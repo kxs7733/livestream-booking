@@ -433,6 +433,7 @@
     <div class="step">
       <div style="display:flex;flex-direction:column;align-items:center;width:28px">
         <div class="step-number">7</div>
+        <div style="width:2px;flex:1;background:#dfe1e6;margin-top:4px"></div>
       </div>
       <div class="step-body">
         <div class="step-title">Confirmed — Track Slot &amp; Samples</div>
@@ -441,6 +442,27 @@
           <li>View stream date/time and brand details</li>
           <li>When brand sends samples → Telegram notification with receipt confirmation button</li>
           <li>Tap "✅ Confirm Receipt" → sample status updates to Received</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="step">
+      <div style="display:flex;flex-direction:column;align-items:center;width:28px">
+        <div class="step-number">8</div>
+      </div>
+      <div class="step-body">
+        <div class="step-title">Reschedule a Confirmed Slot (optional)</div>
+        <div class="step-desc">Dashboard → "🔄 Reschedule" on an <span class="pill pill-approved">Approved</span> application → pick a new date/time and a reschedule reason.</div>
+        <ul class="step-list">
+          <li><strong>Creator Site:</strong> new date must stay within the same calendar month as the current slot. <strong>Seller Site:</strong> new date/time must match one of the brand's predefined seller site timeslots</li>
+          <li>Must still be ≥ 2 hours long, start in the future, and cannot be identical to the current slot</li>
+          <li>Blocked if the new slot is already at capacity (1 creator for Seller Site, 2 for Creator Site) with other creators, or overlaps one of the creator's own other bookings</li>
+          <li>Only one reschedule request can be pending at a time per application</li>
+        </ul>
+        <div style="margin-top:10px; font-size:13px; color:#5e6c84">What happens next depends on timing:</div>
+        <ul class="step-list">
+          <li><strong>More than 3 days before the current stream date, OR the new date is the same as the current date (time-only change):</strong> applies instantly — slot updates immediately, no approval needed</li>
+          <li><strong>3 days or less before the current stream date, AND the new date is different:</strong> held as <span class="pill pill-pending">Pending Approval</span> — internal team must approve or reject before the slot changes. Creator is notified via Telegram either way</li>
         </ul>
       </div>
     </div>
@@ -482,6 +504,7 @@
           <li><strong>Approve</strong> → Brand is visible to creators, internal notification sent</li>
           <li><strong>Reject</strong> → Application closed; brand can resubmit</li>
           <li><strong>Cancel</strong> → Will cancel all linked creator applications</li>
+          <li>On the <span class="pill pill-pending">Pending</span> tab, checkboxes allow selecting multiple applications at once for <strong>"Approve Selected"</strong> or <strong>"Reject Selected"</strong> — rejecting a batch prompts for a single reason that's sent to every selected brand</li>
         </ul>
       </div>
     </div>
@@ -499,6 +522,7 @@
           <li>See Telegram handle, travel willingness, sample preference</li>
           <li><strong>Approve</strong> → Triggers Telegram notification to creator with Confirm/Reject buttons</li>
           <li><strong>Reject</strong> → Creator notified; slot reopens for others</li>
+          <li>On the <span class="pill pill-pending">Pending</span> tab, checkboxes allow selecting multiple applications at once for <strong>"Approve Selected"</strong> or <strong>"Reject Selected"</strong> — rejecting a batch prompts for a single reason that's sent to every selected creator</li>
         </ul>
       </div>
     </div>
@@ -550,6 +574,7 @@
     <div class="step">
       <div style="display:flex;flex-direction:column;align-items:center;width:28px">
         <div class="step-number">7</div>
+        <div style="width:2px;flex:1;background:#dfe1e6;margin-top:4px"></div>
       </div>
       <div class="step-body">
         <div class="step-title">Manage Available Months &amp; Historical Data</div>
@@ -558,6 +583,21 @@
           <li>Dashboard defaults to showing <strong>current month onwards</strong> only</li>
           <li>Toggle <strong>"Show Past Months"</strong> (top-right of dashboard) to load all historical data</li>
           <li>Toggle off returns to current-onwards view</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="step">
+      <div style="display:flex;flex-direction:column;align-items:center;width:28px">
+        <div class="step-number">8</div>
+      </div>
+      <div class="step-body">
+        <div class="step-title">Resolve Pending Reschedule Requests</div>
+        <div class="step-desc">Reschedule requests submitted ≤3 days before the current stream date (and to a different date) are held as <span class="pill pill-pending">Pending Approval</span> until internal team acts — the original slot stays unchanged until then.</div>
+        <ul class="step-list">
+          <li><strong>Approve</strong> → re-checks the new slot isn't already taken and hasn't already passed; if it's since been taken by someone else, offers "Approve Anyway" (double-book) or leave it pending. On success, the slot updates and the creator is notified via Telegram</li>
+          <li><strong>Reject</strong> → requires a reason; original slot is left as-is and the creator is notified via Telegram with the reason shown</li>
+          <li>Internal team can also reschedule a creator's slot directly (on <span class="pill pill-pending">Pending</span> or <span class="pill pill-approved">Approved</span> applications) — this always applies instantly, since internal team is already the approver</li>
         </ul>
       </div>
     </div>
@@ -628,6 +668,25 @@
     </div>
   </div>
 
+  <div class="two-col" style="margin-top:20px">
+    <div class="info-box purple">
+      <h3>Reschedule Request</h3>
+      <div class="status-flow">
+        <span class="pill pill-pending">Pending</span>
+        <span class="status-arrow">→</span>
+        <span class="pill pill-approved">Approved</span>
+        <span style="font-size:12px;color:#5e6c84">(internal approves)</span>
+      </div>
+      <div class="status-flow">
+        <span class="pill pill-pending">Pending</span>
+        <span class="status-arrow">→</span>
+        <span class="pill pill-rejected">Rejected</span>
+        <span style="font-size:12px;color:#5e6c84">(internal rejects — original slot unchanged)</span>
+      </div>
+      <p style="font-size:12px;color:#5e6c84;margin-top:8px">This status lives on the reschedule request itself (<code>reschedule_history</code>), not the creator application. A request only enters <span class="pill pill-pending">Pending</span> when it's creator-initiated, ≤3 days before the current stream date, <em>and</em> to a different date — otherwise it's recorded already <span class="pill pill-approved">Approved</span> and applies instantly.</p>
+    </div>
+  </div>
+
   <hr class="divider">
 
   <!-- ═══════════════════════════════════════════════════ -->
@@ -663,6 +722,14 @@
       Telegram message to creator:<br>"⚠️ Disregard previous sample notification"<br>
       ↓<br>
       No action button needed
+    </div>
+    <div class="telegram-flow">
+      <strong>🔄 Reschedule Resolved</strong><br><br>
+      Reschedule auto-applies, or internal team approves/rejects a pending request<br>
+      ↓<br>
+      Telegram message to creator with the outcome (new slot details, or rejection reason)<br>
+      ↓<br>
+      No action button needed — informational only
     </div>
   </div>
 
@@ -807,6 +874,66 @@
         <td>Full edit only while pending</td>
         <td>Brand Application (self-service Edit)</td>
         <td>The full application form (all fields, same validations as at submission) can only be reopened for editing while status is <span class="pill pill-pending">Pending</span>. Once <span class="pill pill-approved">Approved</span>, only slots and Seller PIC contact details remain editable</td>
+      </tr>
+      <tr>
+        <td>Reschedule allowed only while Approved</td>
+        <td>Creator Application (Reschedule)</td>
+        <td>Creator-initiated reschedule requires current status <span class="pill pill-approved">Approved</span>; internal-initiated reschedule is also allowed on <span class="pill pill-pending">Pending</span> applications</td>
+      </tr>
+      <tr>
+        <td>Reschedule reason required</td>
+        <td>Creator Application (Reschedule)</td>
+        <td>Both a reason code and a description must be provided</td>
+      </tr>
+      <tr>
+        <td>Reschedule must change the slot</td>
+        <td>Creator Application (Reschedule)</td>
+        <td>New date + time cannot be identical to the current slot</td>
+      </tr>
+      <tr>
+        <td>Reschedule must start in the future, min 2hrs</td>
+        <td>Creator Application (Reschedule)</td>
+        <td>New start time must be later than now, and the new slot must still be ≥ 2 hours long</td>
+      </tr>
+      <tr>
+        <td>Seller Site reschedule must match a predefined slot</td>
+        <td>Creator Application (Reschedule, Seller Site only)</td>
+        <td>New date/time must match one of the brand's predefined seller site timeslots</td>
+      </tr>
+      <tr>
+        <td>Creator Site reschedule stays within the same month</td>
+        <td>Creator Application (Reschedule, Creator Site only)</td>
+        <td>New date must fall in the same calendar month as the current slot</td>
+      </tr>
+      <tr>
+        <td>Reschedule slot capacity &amp; self-conflict</td>
+        <td>Creator Application (Reschedule)</td>
+        <td>Blocked if the new slot is already at capacity with other creators (1 for Seller Site, 2 for Creator Site), or overlaps the same creator's own other bookings</td>
+      </tr>
+      <tr>
+        <td>One pending reschedule at a time</td>
+        <td>Creator Application (Reschedule)</td>
+        <td>A second reschedule request cannot be submitted while one is already <span class="pill pill-pending">Pending Approval</span> for the same application</td>
+      </tr>
+      <tr>
+        <td>3-day approval rule</td>
+        <td>Creator Application (Reschedule)</td>
+        <td>Creator-initiated reschedules to a <strong>different date</strong> that is ≤ 3 days before the current stream date require internal team approval before the slot changes</td>
+      </tr>
+      <tr>
+        <td>Same-date reschedule always auto-applies</td>
+        <td>Creator Application (Reschedule)</td>
+        <td>If the new start date is unchanged from the current slot (time-only change), the 3-day approval rule is bypassed — the reschedule applies instantly no matter how close the stream date is</td>
+      </tr>
+      <tr>
+        <td>Internal-initiated reschedules always auto-apply</td>
+        <td>Creator Application (Reschedule)</td>
+        <td>When internal team reschedules on a creator's behalf, the 3-day approval rule never applies — internal team is already the approver</td>
+      </tr>
+      <tr>
+        <td>Bulk reject reason required</td>
+        <td>Brand / Creator Application (Bulk Reject)</td>
+        <td>One rejection reason is required and shared across every selected application — cannot submit the batch with it left blank</td>
       </tr>
     </tbody>
   </table>

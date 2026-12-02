@@ -105,6 +105,12 @@ router.get('/', async (req, res) => {
       case 'bulkApproveBrandApplications':
         result = await bulkApproveBrandApplications(JSON.parse(req.query.ids));
         break;
+      case 'bulkRejectCreatorApplications':
+        result = await bulkRejectCreatorApplications(JSON.parse(req.query.ids), req.query.reason);
+        break;
+      case 'bulkRejectBrandApplications':
+        result = await bulkRejectBrandApplications(JSON.parse(req.query.ids), req.query.reason);
+        break;
       case 'bulkPauseBrandApplications':
         result = await bulkPauseBrandApplications(JSON.parse(req.query.ids), req.query.pause === 'true');
         break;
@@ -803,10 +809,12 @@ async function rescheduleCreatorApplication(id, data, isInternal) {
 
   // 3-day rule: >3 days away reschedules instantly; 3 days or less requires internal approval.
   // Internal-initiated reschedules always apply instantly — internal team is already the approver.
+  // Same-date reschedules (time-only change) also always apply instantly, regardless of days away.
   const today = new Date(); today.setHours(0, 0, 0, 0);
   const slotDate = new Date(String(currentRow.streamDate) + 'T00:00:00');
   const daysUntilSlot = Math.floor((slotDate - today) / 86400000);
-  const needsApproval = !isInternal && daysUntilSlot <= 3;
+  const sameStartDate = String(data.newDate) === String(currentRow.streamDate);
+  const needsApproval = !isInternal && daysUntilSlot <= 3 && !sameStartDate;
 
   if (needsApproval) {
     const { data: existingPending } = await db.client
@@ -1076,6 +1084,25 @@ async function bulkApproveBrandApplications(ids) {
   return { success: true, approved, failed };
 }
 
+// ─── bulkRejectBrandApplications ─────────────────────────────────────────────
+
+async function bulkRejectBrandApplications(ids, reason) {
+  const rejectionReason = String(reason || '').trim();
+  if (!rejectionReason) return { success: false, error: 'A rejection reason is required.' };
+  const rejectedAt = new Date().toISOString();
+  const failed = [];
+  let rejected = 0;
+  for (const id of ids) {
+    const result = await updateBrandApplication(id, { status: 'rejected', rejectedAt, rejectionReason });
+    if (result.success) {
+      rejected++;
+    } else {
+      failed.push({ id, error: result.error });
+    }
+  }
+  return { success: true, rejected, failed };
+}
+
 // ─── bulkPauseBrandApplications ──────────────────────────────────────────────
 
 async function bulkPauseBrandApplications(ids, pause) {
@@ -1107,6 +1134,25 @@ async function bulkApproveCreatorApplications(ids) {
     }
   }
   return { success: true, approved, failed };
+}
+
+// ─── bulkRejectCreatorApplications ───────────────────────────────────────────
+
+async function bulkRejectCreatorApplications(ids, reason) {
+  const rejectionReason = String(reason || '').trim();
+  if (!rejectionReason) return { success: false, error: 'A rejection reason is required.' };
+  const rejectedAt = new Date().toISOString();
+  const failed = [];
+  let rejected = 0;
+  for (const id of ids) {
+    const result = await updateCreatorApplication(id, { status: 'rejected', rejectedAt, rejectionReason });
+    if (result.success) {
+      rejected++;
+    } else {
+      failed.push({ id, error: result.error });
+    }
+  }
+  return { success: true, rejected, failed };
 }
 
 // ─── Auth / Login ─────────────────────────────────────────────────────────────

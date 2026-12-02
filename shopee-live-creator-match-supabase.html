@@ -709,7 +709,7 @@
       brandCancelModal: { show: false, id: null, shopName: '', linkedCreators: [] },
       creatorCancelModal: { show: false, id: null, reason: '' },
       creatorSubmitSuccessModal: { show: false },
-      rejectModal: { show: false, type: null, id: null, reason: '' },
+      rejectModal: { show: false, type: null, id: null, ids: null, reason: '' },
       rescheduleConflictModal: { show: false, historyId: null, message: '' },
       oddSlotsWarningModal: { show: false, remaining: 0, ctx: null },
       internalShowPast: false,
@@ -2589,16 +2589,22 @@
 
     const openRejectModal = (type, id) => {
       if (state.isSubmitting) return;
-      state.rejectModal = { show: true, type, id, reason: '' };
+      state.rejectModal = { show: true, type, id, ids: null, reason: '' };
+      render();
+    };
+
+    const openBulkRejectModal = (type, ids) => {
+      if (state.isSubmitting || !ids.length) return;
+      state.rejectModal = { show: true, type, id: null, ids, reason: '' };
       render();
     };
 
     const submitReject = async () => {
-      const { type, id, reason } = state.rejectModal;
+      const { type, id, ids, reason } = state.rejectModal;
       if (!reason.trim()) { showNotification('Please enter a rejection reason.', 'error'); return; }
       if (state.isSubmitting) return;
       state.isSubmitting = true;
-      state.rejectModal = { show: false, type: null, id: null, reason: '' };
+      state.rejectModal = { show: false, type: null, id: null, ids: null, reason: '' };
       render();
       if (type === 'reschedule') {
         const result = await apiCall('rejectRescheduleRequest', { id, reason: reason.trim() });
@@ -2609,6 +2615,30 @@
         }
         await loadAllData();
         showNotification('Reschedule request rejected. Creator has been notified.');
+        render();
+        return;
+      }
+      if (type === 'brand-bulk' || type === 'creator-bulk') {
+        const action = type === 'brand-bulk' ? 'bulkRejectBrandApplications' : 'bulkRejectCreatorApplications';
+        const result = await apiCall(action, { ids: JSON.stringify(ids), reason: reason.trim() });
+        state.isSubmitting = false;
+        if (!result || !result.success) {
+          showNotification(result?.error || 'Bulk reject failed. Please try again.', 'error');
+          await loadAllData(); return;
+        }
+        const failedIds = new Set((result.failed || []).map(r => r.id));
+        const rejectedAt = new Date().toISOString();
+        for (const bid of ids) {
+          if (failedIds.has(bid)) continue;
+          if (type === 'brand-bulk') updateStateBA(bid, { status: 'rejected', rejectedAt, rejectionReason: reason.trim() });
+          else updateStateCA(bid, { status: 'rejected', rejectedAt, rejectionReason: reason.trim() });
+        }
+        if (type === 'brand-bulk') state.selectedBrandAppIds = {};
+        else state.selectedCreatorAppIds = {};
+        const noun = type === 'brand-bulk' ? 'brand application' : 'application';
+        const msg = `${result.rejected} ${noun}${result.rejected !== 1 ? 's' : ''} rejected` +
+          (result.failed && result.failed.length ? `, ${result.failed.length} failed` : '');
+        showNotification(msg, result.failed && result.failed.length ? 'error' : undefined);
         render();
         return;
       }
@@ -2747,6 +2777,10 @@
       render();
     };
 
+    const handleBulkRejectBrandApps = () => {
+      openBulkRejectModal('brand-bulk', Object.keys(state.selectedBrandAppIds));
+    };
+
     const togglePauseBrandAppSelection = (id, checked) => {
       if (checked) { state.selectedPauseBrandAppIds[id] = true; }
       else { delete state.selectedPauseBrandAppIds[id]; }
@@ -2829,6 +2863,10 @@
         (result.failed && result.failed.length ? `, ${result.failed.length} failed (slot limit reached)` : '');
       showNotification(msg, result.failed && result.failed.length ? 'error' : undefined);
       render();
+    };
+
+    const handleBulkRejectCreatorApps = () => {
+      openBulkRejectModal('creator-bulk', Object.keys(state.selectedCreatorAppIds));
     };
 
     const openCreatorCancelModal = (id) => {
@@ -3918,13 +3956,26 @@
 
     const renderRejectModal = () => {
       if (!state.rejectModal.show) return '';
-      const close = `state.rejectModal = { show: false, type: null, id: null, reason: '' }; render();`;
-      const isReschedule = state.rejectModal.type === 'reschedule';
+      const close = `state.rejectModal = { show: false, type: null, id: null, ids: null, reason: '' }; render();`;
+      const { type, ids } = state.rejectModal;
+      const isReschedule = type === 'reschedule';
+      const isBulk = type === 'brand-bulk' || type === 'creator-bulk';
+      let title = 'Reject Application';
+      let desc = 'Please provide a reason for rejection. This will be sent to the applicant.';
+      if (isReschedule) {
+        title = 'Reject Reschedule Request';
+        desc = 'Please provide a reason for rejecting this reschedule request. The creator will be notified that their original slot still stands.';
+      } else if (isBulk) {
+        const count = (ids || []).length;
+        const noun = type === 'brand-bulk' ? 'brand application' : 'creator application';
+        title = `Reject ${count} ${noun}${count !== 1 ? 's' : ''}`;
+        desc = `This single reason will be sent to all ${count} selected applicant${count !== 1 ? 's' : ''}.`;
+      }
       return `
         <div style="position:fixed;inset:0;background:rgba(0,0,0,0.5);z-index:1000;display:flex;align-items:center;justify-content:center;" onclick="${close}">
           <div style="background:#fff;border-radius:16px;padding:28px;max-width:440px;width:90%;box-shadow:0 20px 60px rgba(0,0,0,0.2);" onclick="event.stopPropagation();">
-            <h3 style="margin:0 0 8px;font-size:18px;color:#e74c3c;">${isReschedule ? 'Reject Reschedule Request' : 'Reject Application'}</h3>
-            <p style="margin:0 0 16px;color:#666;font-size:14px;">${isReschedule ? 'Please provide a reason for rejecting this reschedule request. The creator will be notified that their original slot still stands.' : 'Please provide a reason for rejection. This will be sent to the applicant.'}</p>
+            <h3 style="margin:0 0 8px;font-size:18px;color:#e74c3c;">${title}</h3>
+            <p style="margin:0 0 16px;color:#666;font-size:14px;">${desc}</p>
             <textarea id="reject-reason-input" rows="4"
               style="width:100%;box-sizing:border-box;padding:10px;border:1px solid #ddd;border-radius:8px;font-size:14px;resize:vertical;"
               placeholder="e.g. Creator does not meet follower requirements for this brand"
@@ -8302,6 +8353,11 @@
               ${state.isSubmitting ? 'disabled style="opacity:0.5;cursor:default;"' : ''}>
               Approve Selected (${selectedBrandCount})
             </button>
+            <button onclick="handleBulkRejectBrandApps()"
+              style="padding:6px 18px;border-radius:6px;border:1px solid #e74c3c;background:#fff;color:#e74c3c;font-size:13px;cursor:pointer;font-weight:600;"
+              ${state.isSubmitting ? 'disabled style="opacity:0.5;cursor:default;"' : ''}>
+              Reject Selected (${selectedBrandCount})
+            </button>
           ` : ''}
         </div>
       ` : '';
@@ -8597,6 +8653,11 @@
               style="padding:6px 18px;border-radius:6px;border:none;background:#6c5ce7;color:#fff;font-size:13px;cursor:pointer;font-weight:600;"
               ${state.isSubmitting ? 'disabled style="opacity:0.5;cursor:default;"' : ''}>
               Approve Selected (${selectedCount})
+            </button>
+            <button onclick="handleBulkRejectCreatorApps()"
+              style="padding:6px 18px;border-radius:6px;border:1px solid #e74c3c;background:#fff;color:#e74c3c;font-size:13px;cursor:pointer;font-weight:600;"
+              ${state.isSubmitting ? 'disabled style="opacity:0.5;cursor:default;"' : ''}>
+              Reject Selected (${selectedCount})
             </button>
           ` : ''}
         </div>
