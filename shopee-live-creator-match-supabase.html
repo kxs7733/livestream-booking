@@ -4340,7 +4340,7 @@
 
     const loadInternalTeam = async () => {
       try {
-        const result = await apiCall('getInternalTeam');
+        const result = await apiCall('getInternalTeam', { password: state.currentUser?.password });
         if (result.success) {
           state.internalTeamData = result.data || [];
         } else {
@@ -4358,7 +4358,7 @@
         return;
       }
       try {
-        const result = await apiCall('addInternalTeamMember', { data: state.internalTeamEditingDraft });
+        const result = await apiCall('addInternalTeamMember', { data: state.internalTeamEditingDraft, password: state.currentUser?.password });
         if (result.success) {
           showNotification('Team member added');
           state.internalTeamAddingNew = false;
@@ -4374,7 +4374,7 @@
 
     const handleUpdateInternalTeamMember = async (id) => {
       try {
-        const result = await apiCall('updateInternalTeamMember', { id, data: state.internalTeamEditingDraft });
+        const result = await apiCall('updateInternalTeamMember', { id, data: state.internalTeamEditingDraft, password: state.currentUser?.password });
         if (result.success) {
           showNotification('Team member updated');
           state.internalTeamEditingId = null;
@@ -4391,7 +4391,7 @@
     const handleDeleteInternalTeamMember = async (id) => {
       if (!confirm('Are you sure you want to delete this team member?')) return;
       try {
-        const result = await apiCall('deleteInternalTeamMember', { id });
+        const result = await apiCall('deleteInternalTeamMember', { id, password: state.currentUser?.password });
         if (result.success) {
           showNotification('Team member deleted');
           await loadInternalTeam();
@@ -7292,7 +7292,10 @@
         return;
       }
 
-      state.currentUser = { ...result.member, type: 'internal' };
+      // Retained in-memory (and persisted via the existing lbSession save, same as every other
+      // field on currentUser) so the Internal Team management actions below can re-send it —
+      // those need their own password check since they control who can log in as internal at all.
+      state.currentUser = { ...result.member, type: 'internal', password };
       state.view = 'internal';
       state.internalTab = 'brand-apps';
       state.internalShowPast = false;

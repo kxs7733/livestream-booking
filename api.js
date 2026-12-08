@@ -163,16 +163,16 @@ router.get('/', async (req, res) => {
         result = await getLoginBanner();
         break;
       case 'getInternalTeam':
-        result = await getInternalTeam();
+        result = await getInternalTeam(req.query.password);
         break;
       case 'addInternalTeamMember':
-        result = await addInternalTeamMember(JSON.parse(req.query.data));
+        result = await addInternalTeamMember(JSON.parse(req.query.data), req.query.password);
         break;
       case 'updateInternalTeamMember':
-        result = await updateInternalTeamMember(req.query.id, JSON.parse(req.query.data));
+        result = await updateInternalTeamMember(req.query.id, JSON.parse(req.query.data), req.query.password);
         break;
       case 'deleteInternalTeamMember':
-        result = await deleteInternalTeamMember(req.query.id);
+        result = await deleteInternalTeamMember(req.query.id, req.query.password);
         break;
       case 'searchBrandAppsForBriefReupload':
         result = await searchBrandAppsForBriefReupload(req.query.query);
@@ -262,7 +262,7 @@ async function getAllData(allMonths, pastMonths) {
   }
 
   // Fetch all tables in parallel — filter brand/creator applications server-side
-  const [sellers, affiliates, managedSellers, managedAffiliates, businessMappingValues] =
+  const [sellersRaw, affiliatesRaw, managedSellers, managedAffiliates, businessMappingValues] =
     await Promise.all([
       db.all('sellers'),
       db.all('affiliates'),
@@ -270,6 +270,10 @@ async function getAllData(allMonths, pastMonths) {
       db.all('managed_affiliates'),
       db.all('business_mapping_values'),
     ]);
+  // Never send pinHash/pinSalt to the client — the frontend has no use for them (PIN checks
+  // happen server-side only), and returning them here is a real PIN-cracking exposure.
+  const sellers = sellersRaw.map(({ pinHash, pinSalt, ...rest }) => rest);
+  const affiliates = affiliatesRaw.map(({ pinHash, pinSalt, ...rest }) => rest);
 
   // Fetch all rows for a table in parallel pages (get count first, then all pages simultaneously)
   const PAGE = 1000;
@@ -1180,7 +1184,8 @@ async function validateBrandLogin(shopId, shopName) {
   const byId = sellers.find(s => String(s.id) === String(shopId));
   if (byId) {
     if (String(byId.name).toLowerCase() === String(shopName).toLowerCase()) {
-      return { success: true, exists: true, seller: byId, pinSet: !!byId.pinHash };
+      const { pinHash, pinSalt, ...safeSeller } = byId;
+      return { success: true, exists: true, seller: safeSeller, pinSet: !!pinHash };
     }
     return { success: false, error: 'Shop Name does not match the registered Shop ID. Please check your credentials.' };
   }
@@ -1214,7 +1219,8 @@ async function validateCreatorLogin(affiliateId, phone) {
       await db.client.from('creator_applications').update({ creator_name: managedName, affiliate_username: managedName }).eq('creator_id', String(byId.id));
       byId.name = managedName;
     }
-    return { success: true, exists: true, affiliate: byId, managedName, pinSet: !!byId.pinHash };
+    const { pinHash, pinSalt, ...safeAffiliate } = byId;
+    return { success: true, exists: true, affiliate: safeAffiliate, managedName, pinSet: !!pinHash };
   }
 
   return { success: true, exists: false, managedName };
@@ -2169,7 +2175,17 @@ router.post('/sync-google-sheets', async (req, res) => {
 
 // ─── Internal Team Management ─────────────────────────────────────────────────
 
-async function getInternalTeam() {
+// Stopgap until real per-account sessions ship: these 4 actions manage who can log in as
+// internal team at all (add yourself here -> validateInternalLogin accepts your email), so they
+// need at least the same password gate as logging in, not just the blanket app-wide key.
+function requireInternalPassword(password) {
+  if (String(password) !== INTERNAL_PASSWORD) return { success: false, error: 'Unauthorized' };
+  return null;
+}
+
+async function getInternalTeam(password) {
+  const denied = requireInternalPassword(password);
+  if (denied) return denied;
   try {
     const { data } = await supabase.from('internal_team').select('*').order('created_at', { ascending: false });
     return { success: true, data: data || [] };
@@ -2178,7 +2194,9 @@ async function getInternalTeam() {
   }
 }
 
-async function addInternalTeamMember(memberData) {
+async function addInternalTeamMember(memberData, password) {
+  const denied = requireInternalPassword(password);
+  if (denied) return denied;
   try {
     const { error } = await supabase.from('internal_team').insert({
       id: memberData.id,
@@ -2193,7 +2211,9 @@ async function addInternalTeamMember(memberData) {
   }
 }
 
-async function updateInternalTeamMember(id, updates) {
+async function updateInternalTeamMember(id, updates, password) {
+  const denied = requireInternalPassword(password);
+  if (denied) return denied;
   try {
     const { error } = await supabase.from('internal_team').update(updates).eq('id', id);
     if (error) throw error;
@@ -2203,7 +2223,9 @@ async function updateInternalTeamMember(id, updates) {
   }
 }
 
-async function deleteInternalTeamMember(id) {
+async function deleteInternalTeamMember(id, password) {
+  const denied = requireInternalPassword(password);
+  if (denied) return denied;
   try {
     const { error } = await supabase.from('internal_team').delete().eq('id', id);
     if (error) throw error;
