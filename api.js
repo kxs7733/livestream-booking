@@ -1216,6 +1216,12 @@ async function validateInternalLogin(password, email) {
 async function setPin(userId, userType, pin) {
   if (!/^\d{6}$/.test(String(pin))) return { success: false, error: 'PIN must be exactly 6 digits' };
   const table = userType === 'brand' ? 'sellers' : 'affiliates';
+  const user = await db.findById(table, userId);
+  if (!user) return { success: false, error: 'Account not found' };
+  // First-time setup only — this has no caller identity check, so allowing it to overwrite an
+  // existing PIN would let anyone silently take over any account that already has one set.
+  // Changing an existing PIN must go through changePin, which verifies the current PIN first.
+  if (user.pinHash) return { success: false, error: 'A PIN is already set for this account. Use "Change PIN" instead.' };
   const salt = randomUUID();
   const hash = hashPin(salt, String(pin));
   await db.updateById(table, userId, { pinSalt: salt, pinHash: hash });
