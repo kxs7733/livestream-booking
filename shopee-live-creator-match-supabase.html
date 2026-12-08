@@ -657,7 +657,12 @@
         let path;
         try { path = new URL(url, window.location.origin).pathname; } catch (e) { path = url; }
         if (path === '/api' || path.startsWith('/api/')) {
-          init = { ...init, headers: { ...(init.headers || {}), 'X-App-Key': APP_SHARED_KEY } };
+          const headers = { ...(init.headers || {}), 'X-App-Key': APP_SHARED_KEY };
+          // `state` is declared further below but already assigned by the time any real fetch
+          // call happens (login/page actions), so this closure sees it fine.
+          const token = typeof state !== 'undefined' && state.currentUser && state.currentUser.token;
+          if (token) headers['X-Session-Token'] = token;
+          init = { ...init, headers };
         }
         return originalFetch(input, init);
       };
@@ -1047,7 +1052,16 @@
     };
 
     // Count total timeslots (not applications) for a brand app, excluding rejected
-    const countTakenSlots = (brandAppId) => state.takenSlotsCache?.get(brandAppId) || 0;
+    // Creator sessions get a server-computed count instead of their own full creatorApplications
+    // scan (their state.creatorApplications only holds their own rows now, not everyone's — the
+    // server aggregates across all creators without shipping their PII to the client). Brand/
+    // internal sessions still have everything they need client-side, so they keep using the cache.
+    const countTakenSlots = (brandAppId) => {
+      if (state.serverSlotCounts && state.serverSlotCounts[brandAppId] !== undefined) {
+        return state.serverSlotCounts[brandAppId];
+      }
+      return state.takenSlotsCache?.get(brandAppId) || 0;
+    };
 
     // Count pending creator applications for a brand (for internal dashboard display)
     const countPendingOrApprovedApps = (brandAppId) => {
@@ -1195,12 +1209,20 @@
         });
         const response = await fetch(url.toString(), { redirect: 'follow' });
         const text = await response.text();
+        let parsed;
         try {
-          return JSON.parse(text);
+          parsed = JSON.parse(text);
         } catch (e) {
           console.error('[API]', action, '| Parse error');
           return null;
         }
+        // Session expired/invalid — force back to login instead of leaving the app in a
+        // half-logged-in state where every subsequent action would just fail the same way.
+        if (parsed && parsed.sessionExpired && state.currentUser) {
+          showNotification('Your session has expired. Please log in again.', 'error', 5000);
+          handleLogout();
+        }
+        return parsed;
       } catch (error) {
         console.error('[API]', action, '| Fetch error:', error.message);
         return null;
@@ -1252,23 +1274,16 @@
       if (duration > 0) setTimeout(() => notif.remove(), duration);
     };
 
-    // Silent background prefetch — no loading state, no render. Call after login validates to overlap with PIN entry.
-    const prefetchAllData = () => {
-      state._dataPrefetch = apiCall('getAllData', {});
-    };
-
     // Load all data. Default: current month onward only. Brand/creator "Show Past" toggle: 1 month
     // back. Internal "Show Past" toggle: 3 months back (bounded — no longer allMonths/unbounded).
+    // No pre-login prefetch anymore — getAllData now requires a session token, which only exists
+    // after the PIN is verified, so the load always happens after completeBrandLogin/completeCreatorLogin.
     const loadAllData = async (pastMonths = 0, allMonths = false) => {
       state.isLoading = true;
       render();
       try {
         const params = allMonths ? { allMonths: 'true' } : (pastMonths > 0 ? { pastMonths: pastMonths.toString() } : {});
-        // Use prefetch promise if it was started with default params (login flow)
-        const data = await (state._dataPrefetch && pastMonths === 0 && !allMonths
-          ? state._dataPrefetch
-          : apiCall('getAllData', params));
-        state._dataPrefetch = null;
+        const data = await apiCall('getAllData', params);
         if (data) {
           state.brands = data.brands || data.sellers || [];
           state.creators = data.creators || data.affiliates || [];
@@ -1281,6 +1296,7 @@
           state.managedAffiliates = data.managedAffiliates || [];
           state.businessMappingValues = data.businessMappingValues || [];
           state.rescheduleHistory = data.rescheduleHistory || [];
+          state.serverSlotCounts = data.slotCounts || null;
           // Strip shopId from brand applications when viewed by creators to prevent account impersonation
           if (state.currentUser?.type === 'creator') {
             state.brandApplications = state.brandApplications.map(({ shopId, ...rest }) => rest);
@@ -1299,10 +1315,10 @@
     // ========================
 
     const completeBrandLogin = async () => {
-      const { brand, shopId, shopName } = state.loginPendingData;
+      const { brand, shopId, shopName, token } = state.loginPendingData;
       state.loginStep = 'credentials';
       state.loginPendingData = null;
-      state.currentUser = { ...brand, type: 'brand', shopId, shopName };
+      state.currentUser = { ...brand, type: 'brand', shopId, shopName, token };
       state.view = (brand.siteAddress && brand.sitePostalCode) ? 'brand' : 'brand-setup';
       state.brandTab = 'my-applications';
       state.showBrandForm = false;
@@ -1311,10 +1327,10 @@
     };
 
     const completeCreatorLogin = async () => {
-      const { creator, phone } = state.loginPendingData;
+      const { creator, phone, token } = state.loginPendingData;
       state.loginStep = 'credentials';
       state.loginPendingData = null;
-      state.currentUser = { ...creator, type: 'creator', phone };
+      state.currentUser = { ...creator, type: 'creator', phone, token };
       state.view = (creator.shippingAddress && creator.shippingPostalCode) ? 'creator' : 'creator-setup';
       state.creatorTab = 'available';
       state.isLoading = false;
@@ -1337,13 +1353,24 @@
       state.isLoading = true;
       render();
       const result = await apiCall('setPin', { userId, userType, pin });
-      state.isLoading = false;
       if (!result || !result.success) {
+        state.isLoading = false;
         showNotification(result ? result.error : 'Failed to set PIN. Please try again.', 'error');
         if (btn) btn.disabled = false;
         render();
         return;
       }
+      // setPin itself can't mint a session (it has no caller-identity check) — mint one the same
+      // way a normal login does, by proving the PIN we just set via validatePin.
+      const sessionResult = await apiCall('validatePin', { userId, userType, pin });
+      state.isLoading = false;
+      if (!sessionResult || !sessionResult.success || !sessionResult.valid) {
+        showNotification('PIN was set but logging in failed — please log in again.', 'error');
+        if (btn) btn.disabled = false;
+        render();
+        return;
+      }
+      state.loginPendingData.token = sessionResult.token;
       if (userType === 'brand') await completeBrandLogin();
       else await completeCreatorLogin();
     };
@@ -1373,6 +1400,7 @@
         render();
         return;
       }
+      state.loginPendingData.token = result.token;
       if (userType === 'brand') await completeBrandLogin();
       else await completeCreatorLogin();
     };
@@ -1399,8 +1427,6 @@
         render();
         return;
       }
-
-      prefetchAllData(); // start background fetch while user enters PIN
 
       let brand;
       if (validation.exists) {
@@ -1434,8 +1460,6 @@
         render();
         return;
       }
-
-      prefetchAllData(); // start background fetch while user enters PIN
 
       let creator;
       if (validation.exists) {
@@ -3160,6 +3184,10 @@
     };
 
     const handleLogout = () => {
+      // Fire-and-forget: invalidate the session server-side too, not just locally, so a copied
+      // token can't be replayed after logout. Don't block the UI on it.
+      const token = state.currentUser && state.currentUser.token;
+      if (token) apiCall('logout', { token }).catch(() => {});
       sessionStorage.removeItem('lbSession');
       state.currentUser = null;
       state.view = 'landing';
@@ -4340,7 +4368,7 @@
 
     const loadInternalTeam = async () => {
       try {
-        const result = await apiCall('getInternalTeam', { password: state.currentUser?.password });
+        const result = await apiCall('getInternalTeam');
         if (result.success) {
           state.internalTeamData = result.data || [];
         } else {
@@ -4358,7 +4386,7 @@
         return;
       }
       try {
-        const result = await apiCall('addInternalTeamMember', { data: state.internalTeamEditingDraft, password: state.currentUser?.password });
+        const result = await apiCall('addInternalTeamMember', { data: state.internalTeamEditingDraft });
         if (result.success) {
           showNotification('Team member added');
           state.internalTeamAddingNew = false;
@@ -4374,7 +4402,7 @@
 
     const handleUpdateInternalTeamMember = async (id) => {
       try {
-        const result = await apiCall('updateInternalTeamMember', { id, data: state.internalTeamEditingDraft, password: state.currentUser?.password });
+        const result = await apiCall('updateInternalTeamMember', { id, data: state.internalTeamEditingDraft });
         if (result.success) {
           showNotification('Team member updated');
           state.internalTeamEditingId = null;
@@ -4391,7 +4419,7 @@
     const handleDeleteInternalTeamMember = async (id) => {
       if (!confirm('Are you sure you want to delete this team member?')) return;
       try {
-        const result = await apiCall('deleteInternalTeamMember', { id, password: state.currentUser?.password });
+        const result = await apiCall('deleteInternalTeamMember', { id });
         if (result.success) {
           showNotification('Team member deleted');
           await loadInternalTeam();
@@ -7292,10 +7320,7 @@
         return;
       }
 
-      // Retained in-memory (and persisted via the existing lbSession save, same as every other
-      // field on currentUser) so the Internal Team management actions below can re-send it —
-      // those need their own password check since they control who can log in as internal at all.
-      state.currentUser = { ...result.member, type: 'internal', password };
+      state.currentUser = { ...result.member, type: 'internal', token: result.token };
       state.view = 'internal';
       state.internalTab = 'brand-apps';
       state.internalShowPast = false;

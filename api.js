@@ -4,6 +4,7 @@ const router = express.Router();
 const { google } = require('googleapis');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 const { db, supabase } = require('./lib/db');
 const { hashPin, randomUUID } = require('./lib/auth');
@@ -47,6 +48,86 @@ router.use((req, res, next) => {
   next();
 });
 
+// ─── Real per-account sessions ───────────────────────────────────────────────
+// The shared key above only proves "this came from our app" — it says nothing about WHO is
+// asking. These sessions are minted on validatePin/validateInternalLogin success and are what
+// every action below uses to decide what a given caller may actually see or change.
+
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+async function createSession(role, identity) {
+  const token = crypto.randomBytes(32).toString('base64url');
+  const now = new Date();
+  await db.insert('sessions', {
+    token, role, identity: String(identity),
+    createdAt: now.toISOString(),
+    expiresAt: new Date(now.getTime() + SESSION_TTL_MS).toISOString(),
+  });
+  return token;
+}
+
+async function destroySession(token) {
+  if (!token) return;
+  await db.client.from('sessions').delete().eq('token', String(token));
+}
+
+async function logout(token) {
+  await destroySession(token);
+  return { success: true };
+}
+
+function isInternal(session) {
+  return !!session && session.role === 'internal';
+}
+
+async function isBrandOwner(session, brandApplicationId) {
+  if (!session || session.role !== 'brand') return false;
+  const row = await db.findById('brand_applications', brandApplicationId);
+  // brandId (not shopId) is the authoritative "who submitted this" field — set to the logged-in
+  // brand's own id at creation (shopId is a business field that can differ for internal-assisted
+  // submissions). Matches the same field the frontend already self-filters on.
+  return !!row && String(row.brandId) === String(session.identity);
+}
+
+async function isCreatorOwner(session, creatorApplicationId) {
+  if (!session || session.role !== 'creator') return false;
+  const row = await db.findById('creator_applications', creatorApplicationId);
+  return !!row && String(row.creatorId) === String(session.identity);
+}
+
+// Actions callable before any session exists — the login/registration flow itself. Everything
+// else below needs a valid, unexpired session token.
+const PUBLIC_ACTIONS = new Set([
+  'validateBrandLogin', 'validateCreatorLogin', 'validateInternalLogin',
+  'addSeller', 'addAffiliate', 'setPin', 'validatePin', 'getLoginBanner', 'logout',
+]);
+// Fixed routes with no `action` param — cron-only (server.js calling itself) or Telegram's own
+// servers, neither of which has a login session at all. Telegram is already exempt above too.
+const NO_SESSION_PATHS = new Set(['/telegram-webhook', '/syncManagedData', '/sync-google-sheets']);
+
+router.use(async (req, res, next) => {
+  if (NO_SESSION_PATHS.has(req.path)) return next();
+
+  let action = req.query.action;
+  if (!action && req.method === 'POST') {
+    let bodyObj = req.body;
+    if (typeof bodyObj === 'string') { try { bodyObj = JSON.parse(bodyObj); } catch (e) { bodyObj = null; } }
+    action = bodyObj && bodyObj.action;
+  }
+  if (PUBLIC_ACTIONS.has(action)) return next();
+
+  const token = req.headers['x-session-token'];
+  if (!token) {
+    return res.status(401).json({ success: false, error: 'Please log in.', sessionExpired: true });
+  }
+  const { data, error } = await db.client.from('sessions').select('role, identity, expires_at').eq('token', String(token)).maybeSingle();
+  if (error || !data || new Date(data.expires_at) < new Date()) {
+    return res.status(401).json({ success: false, error: 'Session expired. Please log in again.', sessionExpired: true });
+  }
+  req.session = { role: data.role, identity: data.identity };
+  next();
+});
+
 // ─── Utilities ─────────────────────────────────────────────────────────────────
 
 function getCurrentMonthStr() {
@@ -70,7 +151,7 @@ router.get('/', async (req, res) => {
     let result;
     switch (action) {
       case 'getAllData':
-        result = await getAllData(req.query.allMonths === 'true', parseInt(req.query.pastMonths || 0));
+        result = await getAllData(req.session, req.query.allMonths === 'true', parseInt(req.query.pastMonths || 0));
         break;
       case 'addSeller':
         result = await addSeller(JSON.parse(req.query.data));
@@ -78,58 +159,107 @@ router.get('/', async (req, res) => {
       case 'addAffiliate':
         result = await addAffiliate(JSON.parse(req.query.data));
         break;
-      case 'addBrandApplication':
-        result = await addBrandApplication(JSON.parse(req.query.data));
+      case 'addBrandApplication': {
+        // Internal team may also submit on a shop's behalf (frontend sets brandId to the
+        // selected shop in that case, not the caller's own identity) — allow both paths.
+        const data = JSON.parse(req.query.data);
+        const okBrand = isInternal(req.session) || (req.session.role === 'brand' && String(data.brandId) === String(req.session.identity));
+        if (!okBrand) { result = { success: false, error: 'Unauthorized' }; break; }
+        result = await addBrandApplication(data);
         break;
-      case 'addCreatorApplication':
-        result = await addCreatorApplication(JSON.parse(req.query.data));
+      }
+      case 'addCreatorApplication': {
+        // Internal team may also submit on a creator's behalf — same reasoning as above.
+        const data = JSON.parse(req.query.data);
+        const okCreator = isInternal(req.session) || (req.session.role === 'creator' && String(data.creatorId) === String(req.session.identity));
+        if (!okCreator) { result = { success: false, error: 'Unauthorized' }; break; }
+        result = await addCreatorApplication(data);
         break;
-      case 'updateBrandApplication':
-        result = await updateBrandApplication(req.query.id, JSON.parse(req.query.data));
+      }
+      case 'updateBrandApplication': {
+        const data = JSON.parse(req.query.data);
+        const isApprovalDecision = data.status === 'approved' || data.status === 'rejected';
+        if (isApprovalDecision) {
+          if (!isInternal(req.session)) { result = { success: false, error: 'Unauthorized' }; break; }
+        } else if (!isInternal(req.session) && !(await isBrandOwner(req.session, req.query.id))) {
+          result = { success: false, error: 'Unauthorized' }; break;
+        }
+        result = await updateBrandApplication(req.query.id, data);
         break;
+      }
       case 'toggleBrandPause':
+        if (!isInternal(req.session)) { result = { success: false, error: 'Unauthorized' }; break; }
         result = await toggleBrandPause(req.query.id);
         break;
       case 'increaseBrandAppSlots':
+        if (!(await isBrandOwner(req.session, req.query.id))) { result = { success: false, error: 'Unauthorized' }; break; }
         result = await increaseBrandAppSlots(req.query.id, req.query.additionalCount);
         break;
       case 'increaseSellerSiteSlots':
+        if (!(await isBrandOwner(req.session, req.query.id))) { result = { success: false, error: 'Unauthorized' }; break; }
         result = await increaseSellerSiteSlots(req.query.id, req.query.newTimeslots);
         break;
       case 'editPendingBrandApplication':
+        if (!(await isBrandOwner(req.session, req.query.id))) { result = { success: false, error: 'Unauthorized' }; break; }
         result = await editPendingBrandApplication(req.query.id, JSON.parse(req.query.data));
         break;
       case 'setBrandAppSlots':
+        if (!isInternal(req.session)) { result = { success: false, error: 'Unauthorized' }; break; }
         result = await setBrandAppSlots(req.query.id, JSON.parse(req.query.data));
         break;
       case 'cancelBrandApplication':
+        if (!isInternal(req.session) && !(await isBrandOwner(req.session, req.query.id))) {
+          result = { success: false, error: 'Unauthorized' }; break;
+        }
         result = await cancelBrandApplication(req.query.id, req.query.cancelReason);
         break;
-      case 'updateCreatorApplication':
-        result = await updateCreatorApplication(req.query.id, JSON.parse(req.query.data));
+      case 'updateCreatorApplication': {
+        const data = JSON.parse(req.query.data);
+        const isApprovalDecision = data.status === 'approved' || data.status === 'rejected';
+        if (isApprovalDecision) {
+          if (!isInternal(req.session)) { result = { success: false, error: 'Unauthorized' }; break; }
+        } else if (!isInternal(req.session) && !(await isCreatorOwner(req.session, req.query.id))) {
+          result = { success: false, error: 'Unauthorized' }; break;
+        }
+        result = await updateCreatorApplication(req.query.id, data);
         break;
-      case 'rescheduleCreatorApplication':
-        result = await rescheduleCreatorApplication(req.query.id, JSON.parse(req.query.data), req.query.isInternal === 'true');
+      }
+      case 'rescheduleCreatorApplication': {
+        const isInternalFlag = req.query.isInternal === 'true';
+        if (isInternalFlag) {
+          if (!isInternal(req.session)) { result = { success: false, error: 'Unauthorized' }; break; }
+        } else if (!(await isCreatorOwner(req.session, req.query.id))) {
+          result = { success: false, error: 'Unauthorized' }; break;
+        }
+        result = await rescheduleCreatorApplication(req.query.id, JSON.parse(req.query.data), isInternalFlag);
         break;
+      }
       case 'approveRescheduleRequest':
+        if (!isInternal(req.session)) { result = { success: false, error: 'Unauthorized' }; break; }
         result = await approveRescheduleRequest(req.query.id, req.query.force === 'true');
         break;
       case 'rejectRescheduleRequest':
+        if (!isInternal(req.session)) { result = { success: false, error: 'Unauthorized' }; break; }
         result = await rejectRescheduleRequest(req.query.id, req.query.reason);
         break;
       case 'bulkApproveCreatorApplications':
+        if (!isInternal(req.session)) { result = { success: false, error: 'Unauthorized' }; break; }
         result = await bulkApproveCreatorApplications(JSON.parse(req.query.ids));
         break;
       case 'bulkApproveBrandApplications':
+        if (!isInternal(req.session)) { result = { success: false, error: 'Unauthorized' }; break; }
         result = await bulkApproveBrandApplications(JSON.parse(req.query.ids));
         break;
       case 'bulkRejectCreatorApplications':
+        if (!isInternal(req.session)) { result = { success: false, error: 'Unauthorized' }; break; }
         result = await bulkRejectCreatorApplications(JSON.parse(req.query.ids), req.query.reason);
         break;
       case 'bulkRejectBrandApplications':
+        if (!isInternal(req.session)) { result = { success: false, error: 'Unauthorized' }; break; }
         result = await bulkRejectBrandApplications(JSON.parse(req.query.ids), req.query.reason);
         break;
       case 'bulkPauseBrandApplications':
+        if (!isInternal(req.session)) { result = { success: false, error: 'Unauthorized' }; break; }
         result = await bulkPauseBrandApplications(JSON.parse(req.query.ids), req.query.pause === 'true');
         break;
       case 'validateBrandLogin':
@@ -139,9 +269,15 @@ router.get('/', async (req, res) => {
         result = await validateCreatorLogin(req.query.affiliateId, req.query.phone);
         break;
       case 'updateSellerProfile':
+        if (req.session.role !== 'brand' || String(req.query.shopId) !== String(req.session.identity)) {
+          result = { success: false, error: 'Unauthorized' }; break;
+        }
         result = await updateSellerProfile(req.query.shopId, JSON.parse(req.query.data));
         break;
       case 'updateAffiliateProfile':
+        if (req.session.role !== 'creator' || String(req.query.affiliateId) !== String(req.session.identity)) {
+          result = { success: false, error: 'Unauthorized' }; break;
+        }
         result = await updateAffiliateProfile(req.query.affiliateId, JSON.parse(req.query.data));
         break;
       case 'validateInternalLogin':
@@ -154,42 +290,59 @@ router.get('/', async (req, res) => {
         result = await validatePin(req.query.userId, req.query.userType, req.query.pin);
         break;
       case 'changePin':
+        if ((req.session.role !== 'brand' && req.session.role !== 'creator') || String(req.query.userId) !== String(req.session.identity)) {
+          result = { success: false, error: 'Unauthorized' }; break;
+        }
         result = await changePin(req.query.userId, req.query.userType, req.query.currentPin, req.query.newPin);
         break;
       case 'adminResetPin':
+        if (!isInternal(req.session)) { result = { success: false, error: 'Unauthorized' }; break; }
         result = await adminResetPin(req.query.userId, req.query.userType);
         break;
       case 'getLoginBanner':
         result = await getLoginBanner();
         break;
+      case 'logout':
+        result = await logout(req.query.token);
+        break;
       case 'getInternalTeam':
-        result = await getInternalTeam(req.query.password);
+        if (!isInternal(req.session)) { result = { success: false, error: 'Unauthorized' }; break; }
+        result = await getInternalTeam();
         break;
       case 'addInternalTeamMember':
-        result = await addInternalTeamMember(JSON.parse(req.query.data), req.query.password);
+        if (!isInternal(req.session)) { result = { success: false, error: 'Unauthorized' }; break; }
+        result = await addInternalTeamMember(JSON.parse(req.query.data));
         break;
       case 'updateInternalTeamMember':
-        result = await updateInternalTeamMember(req.query.id, JSON.parse(req.query.data), req.query.password);
+        if (!isInternal(req.session)) { result = { success: false, error: 'Unauthorized' }; break; }
+        result = await updateInternalTeamMember(req.query.id, JSON.parse(req.query.data));
         break;
       case 'deleteInternalTeamMember':
-        result = await deleteInternalTeamMember(req.query.id, req.query.password);
+        if (!isInternal(req.session)) { result = { success: false, error: 'Unauthorized' }; break; }
+        result = await deleteInternalTeamMember(req.query.id);
         break;
       case 'searchBrandAppsForBriefReupload':
+        if (!isInternal(req.session)) { result = { success: false, error: 'Unauthorized' }; break; }
         result = await searchBrandAppsForBriefReupload(req.query.query);
         break;
       case 'updateBriefLink':
+        if (!isInternal(req.session)) { result = { success: false, error: 'Unauthorized' }; break; }
         result = await updateBriefLink(req.query.appId, req.query.briefUrl);
         break;
       case 'updateShopId':
+        if (!isInternal(req.session)) { result = { success: false, error: 'Unauthorized' }; break; }
         result = await updateShopId(req.query.oldShopId, req.query.newShopId);
         break;
       case 'updateAffiliateId':
+        if (!isInternal(req.session)) { result = { success: false, error: 'Unauthorized' }; break; }
         result = await updateAffiliateId(req.query.oldAffiliateId, req.query.newAffiliateId);
         break;
       case 'previewArchiveCandidates':
+        if (!isInternal(req.session)) { result = { success: false, error: 'Unauthorized' }; break; }
         result = await previewArchiveCandidates(parseInt(req.query.months || 3));
         break;
       case 'exportArchiveToSheets':
+        if (!isInternal(req.session)) { result = { success: false, error: 'Unauthorized' }; break; }
         result = await exportArchiveToSheets(parseInt(req.query.months || 3));
         break;
       default:
@@ -208,14 +361,18 @@ router.post('/', async (req, res) => {
   try {
     const body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
     if (body && body.action === 'uploadBrief') {
+      // Identity-agnostic — just proxies a file upload, any logged-in role may call it. The
+      // session middleware above already required a valid session to reach this point.
       const result = await uploadBriefFile(body.fileName, body.fileData, body.mimeType);
       return res.json(result);
     }
     if (body && body.action === 'bulkAddBrandApplications') {
+      if (!isInternal(req.session)) return res.json({ success: false, error: 'Unauthorized' });
       const result = await bulkAddBrandApplications(body.applications);
       return res.json(result);
     }
     if (body && body.action === 'deleteArchivedApplications') {
+      if (!isInternal(req.session)) return res.json({ success: false, error: 'Unauthorized' });
       // POST body, not a GET query param — a first catch-up run can carry thousands of IDs,
       // which would blow past URL length limits if sent as a query string.
       const result = await deleteArchivedApplications(body.ids || {});
@@ -249,7 +406,7 @@ router.post('/telegram-webhook', async (req, res) => {
 
 // ─── getAllData ────────────────────────────────────────────────────────────────
 
-async function getAllData(allMonths, pastMonths) {
+async function getAllData(session, allMonths, pastMonths) {
   // Compute filter month
   let filterMonth = null;
   if (!allMonths) {
@@ -353,7 +510,64 @@ async function getAllData(allMonths, pastMonths) {
     return obj;
   });
 
-  return { sellers, affiliates, slots: [], bookings: [], brandApplications, creatorApplications, managedSellers, managedAffiliates, businessMappingValues, rescheduleHistory };
+  const full = { sellers, affiliates, slots: [], bookings: [], brandApplications, creatorApplications, managedSellers, managedAffiliates, businessMappingValues, rescheduleHistory };
+
+  // Internal sees everything, unchanged — that's their job. Brand/creator sessions get scoped
+  // to what they actually need; this is in addition to (not instead of) the pinHash/pinSalt
+  // stripping above, since the raw tables still held real cross-account PII otherwise:
+  // every seller's address/postal code and every *other* creator's phone/telegram/shipping
+  // address were being shipped to any logged-in brand/creator just because they were logged in.
+  if (isInternal(session)) return full;
+
+  if (session.role === 'brand') {
+    const ownBrandApps = brandApplications.filter(a => String(a.brandId) === String(session.identity));
+    const ownBrandAppIds = new Set(ownBrandApps.map(a => String(a.id)));
+    const ownCreatorApps = creatorApplications.filter(c => ownBrandAppIds.has(String(c.brandApplicationId)));
+    const ownCaIds = new Set(ownCreatorApps.map(c => String(c.id)));
+    return {
+      sellers: sellers.filter(s => String(s.id) === String(session.identity)),
+      affiliates: [],
+      slots: [], bookings: [],
+      brandApplications: ownBrandApps,
+      creatorApplications: ownCreatorApps,
+      managedSellers, managedAffiliates, businessMappingValues,
+      rescheduleHistory: rescheduleHistory.filter(h => ownCaIds.has(String(h.creatorApplicationId))),
+    };
+  }
+
+  if (session.role === 'creator') {
+    const ownCreatorApps = creatorApplications.filter(c => String(c.creatorId) === String(session.identity));
+    const ownCaIds = new Set(ownCreatorApps.map(c => String(c.id)));
+    // Browsing "available brands" only ever needs approved brand applications, never the raw
+    // `sellers` table — every field shown on a brand card is already denormalized onto the
+    // brandApplications row itself at submission time.
+    const approvedBrandApps = brandApplications.filter(a => String(a.status).trim().toLowerCase() === 'approved');
+    // Remaining-slot count per brand application, computed server-side from ALL creators' rows
+    // (not sent to the client) so a creator can see "is this brand full?" without receiving
+    // every other creator's name/phone/telegram/shipping address just to count them. Matches
+    // the existing client-side cache's exact counting rule (rebuildInternalDisplayArrays):
+    // only 'approved' rows with a streamDate set count as a taken slot.
+    const slotCounts = {};
+    for (const c of creatorApplications) {
+      if (String(c.status).trim().toLowerCase() !== 'approved') continue;
+      if (!c.streamDate) continue;
+      const key = String(c.brandApplicationId);
+      slotCounts[key] = (slotCounts[key] || 0) + 1;
+    }
+    return {
+      sellers: [],
+      affiliates: affiliates.filter(a => String(a.id) === String(session.identity)),
+      slots: [], bookings: [],
+      brandApplications: approvedBrandApps,
+      creatorApplications: ownCreatorApps,
+      managedSellers, managedAffiliates, businessMappingValues,
+      rescheduleHistory: rescheduleHistory.filter(h => ownCaIds.has(String(h.creatorApplicationId))),
+      slotCounts,
+    };
+  }
+
+  // Unrecognized role — deny by default rather than fall through to the full dataset.
+  return { sellers: [], affiliates: [], slots: [], bookings: [], brandApplications: [], creatorApplications: [], managedSellers: [], managedAffiliates: [], businessMappingValues: [], rescheduleHistory: [], slotCounts: {} };
 }
 
 function snakeToCamelLocal(s) {
@@ -1231,7 +1445,10 @@ async function validateInternalLogin(password, email) {
   if (!email || !String(email).trim()) return { success: false, error: 'Please enter your email.' };
   const emailStr = String(email).trim().toLowerCase();
   const { data } = await db.client.from('internal_team').select('id, email').ilike('email', emailStr).maybeSingle();
-  if (data) return { success: true, member: { id: data.id, email: emailStr } };
+  if (data) {
+    const token = await createSession('internal', emailStr);
+    return { success: true, member: { id: data.id, email: emailStr }, token };
+  }
   return { success: false, error: 'Email not registered. Please contact an administrator.' };
 }
 
@@ -1258,7 +1475,10 @@ async function validatePin(userId, userType, pin) {
   if (!user) return { success: false, error: 'User not found' };
   if (!user.pinHash) return { success: false, error: 'No PIN set' };
   const hash = hashPin(String(user.pinSalt), String(pin));
-  return { success: true, valid: hash === String(user.pinHash) };
+  const valid = hash === String(user.pinHash);
+  if (!valid) return { success: true, valid: false };
+  const token = await createSession(userType === 'brand' ? 'brand' : 'creator', userId);
+  return { success: true, valid: true, token };
 }
 
 async function changePin(userId, userType, currentPin, newPin) {
@@ -1791,6 +2011,7 @@ router.post('/syncManagedData', async (req, res) => {
 // ─── Business Mapping Values Config ────────────────────────────────────────────
 
 router.get('/configTable', async (req, res) => {
+  if (!isInternal(req.session)) return res.status(401).json({ error: 'Unauthorized' });
   try {
     const { data, error } = await supabase.from('business_mapping_values').select('*');
     if (error) throw error;
@@ -1802,6 +2023,7 @@ router.get('/configTable', async (req, res) => {
 });
 
 router.post('/configTable/add', async (req, res) => {
+  if (!isInternal(req.session)) return res.status(401).json({ error: 'Unauthorized' });
   try {
     const { type, code, description, active } = req.body;
     const { data, error } = await supabase
@@ -1817,6 +2039,7 @@ router.post('/configTable/add', async (req, res) => {
 });
 
 router.post('/configTable/update', async (req, res) => {
+  if (!isInternal(req.session)) return res.status(401).json({ error: 'Unauthorized' });
   try {
     const { id, type, code, description, active } = req.body;
     const { data, error } = await supabase
@@ -1833,6 +2056,7 @@ router.post('/configTable/update', async (req, res) => {
 });
 
 router.post('/configTable/delete', async (req, res) => {
+  if (!isInternal(req.session)) return res.status(401).json({ error: 'Unauthorized' });
   try {
     const { id } = req.body;
     const { error } = await supabase
@@ -2174,18 +2398,10 @@ router.post('/sync-google-sheets', async (req, res) => {
 });
 
 // ─── Internal Team Management ─────────────────────────────────────────────────
+// Gated by the dispatch layer's isInternal(req.session) check — a real internal session already
+// proves the password was checked at login, so these no longer need their own password re-check.
 
-// Stopgap until real per-account sessions ship: these 4 actions manage who can log in as
-// internal team at all (add yourself here -> validateInternalLogin accepts your email), so they
-// need at least the same password gate as logging in, not just the blanket app-wide key.
-function requireInternalPassword(password) {
-  if (String(password) !== INTERNAL_PASSWORD) return { success: false, error: 'Unauthorized' };
-  return null;
-}
-
-async function getInternalTeam(password) {
-  const denied = requireInternalPassword(password);
-  if (denied) return denied;
+async function getInternalTeam() {
   try {
     const { data } = await supabase.from('internal_team').select('*').order('created_at', { ascending: false });
     return { success: true, data: data || [] };
@@ -2194,9 +2410,7 @@ async function getInternalTeam(password) {
   }
 }
 
-async function addInternalTeamMember(memberData, password) {
-  const denied = requireInternalPassword(password);
-  if (denied) return denied;
+async function addInternalTeamMember(memberData) {
   try {
     const { error } = await supabase.from('internal_team').insert({
       id: memberData.id,
@@ -2211,9 +2425,7 @@ async function addInternalTeamMember(memberData, password) {
   }
 }
 
-async function updateInternalTeamMember(id, updates, password) {
-  const denied = requireInternalPassword(password);
-  if (denied) return denied;
+async function updateInternalTeamMember(id, updates) {
   try {
     const { error } = await supabase.from('internal_team').update(updates).eq('id', id);
     if (error) throw error;
@@ -2223,9 +2435,7 @@ async function updateInternalTeamMember(id, updates, password) {
   }
 }
 
-async function deleteInternalTeamMember(id, password) {
-  const denied = requireInternalPassword(password);
-  if (denied) return denied;
+async function deleteInternalTeamMember(id) {
   try {
     const { error } = await supabase.from('internal_team').delete().eq('id', id);
     if (error) throw error;

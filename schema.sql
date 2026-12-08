@@ -189,3 +189,16 @@ CREATE TABLE IF NOT EXISTS properties (
   key TEXT PRIMARY KEY,
   value TEXT DEFAULT ''
 );
+
+-- Real per-account login sessions (replaces trusting unverified id params from the client).
+-- Minted on validatePin/validateInternalLogin success; checked on every other action.
+-- RLS enabled with zero policies — only the server's service_role key can touch this table.
+CREATE TABLE IF NOT EXISTS sessions (
+  token TEXT PRIMARY KEY,
+  role TEXT NOT NULL,
+  identity TEXT NOT NULL,
+  created_at TEXT DEFAULT '',
+  expires_at TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_role_identity ON sessions(role, identity);
+ALTER TABLE sessions ENABLE ROW LEVEL SECURITY;
