@@ -95,6 +95,16 @@ async function isCreatorOwner(session, creatorApplicationId) {
   return !!row && String(row.creatorId) === String(session.identity);
 }
 
+// A brand also needs to touch creator_applications rows tied to its own brand applications —
+// e.g. marking a sample as sent/received's courier+tracking, editing shipping info. Not an
+// approval decision (that stays internal-only), just managing their own confirmed creators.
+async function isBrandOwnerOfCreatorApp(session, creatorApplicationId) {
+  if (!session || session.role !== 'brand') return false;
+  const caRow = await db.findById('creator_applications', creatorApplicationId);
+  if (!caRow) return false;
+  return isBrandOwner(session, caRow.brandApplicationId);
+}
+
 // Actions callable before any session exists — the login/registration flow itself. Everything
 // else below needs a valid, unexpired session token.
 const PUBLIC_ACTIONS = new Set([
@@ -222,12 +232,21 @@ router.get('/', async (req, res) => {
         result = await cancelBrandApplication(req.query.id, req.query.cancelReason);
         break;
       case 'updateCreatorApplication': {
+        // Covers several distinct flows under one action: internal approve/reject a pending
+        // application (internal-only); a creator rejecting their own already-approved slot
+        // (rejectedBy:'creator' — creator-owns); and everything else a brand or creator does to
+        // manage an existing application (cancel, mark sample sent/received, shipping info,
+        // etc.) — allowed for internal, the owning creator, OR the brand that owns the
+        // underlying brand application (e.g. marking a sample as sent is a brand action).
         const data = JSON.parse(req.query.data);
-        const isApprovalDecision = data.status === 'approved' || data.status === 'rejected';
+        const isApprovalDecision = (data.status === 'approved' || data.status === 'rejected') && String(data.rejectedBy || '') !== 'creator';
         if (isApprovalDecision) {
           if (!isInternal(req.session)) { result = { success: false, error: 'Unauthorized' }; break; }
-        } else if (!isInternal(req.session) && !(await isCreatorOwner(req.session, req.query.id))) {
-          result = { success: false, error: 'Unauthorized' }; break;
+        } else {
+          const allowed = isInternal(req.session)
+            || await isCreatorOwner(req.session, req.query.id)
+            || await isBrandOwnerOfCreatorApp(req.session, req.query.id);
+          if (!allowed) { result = { success: false, error: 'Unauthorized' }; break; }
         }
         result = await updateCreatorApplication(req.query.id, data);
         break;
