@@ -204,7 +204,11 @@ router.get('/', async (req, res) => {
         result = await increaseSellerSiteSlots(req.query.id, req.query.newTimeslots);
         break;
       case 'editPendingBrandApplication':
-        if (!(await isBrandOwner(req.session, req.query.id))) { result = { success: false, error: 'Unauthorized' }; break; }
+        // Shared with internal-on-behalf editing (handleSubmitBrandApplication's `if (editId)`
+        // branch runs for both brand self-service and internal, same as toggleBrandPause).
+        if (!isInternal(req.session) && !(await isBrandOwner(req.session, req.query.id))) {
+          result = { success: false, error: 'Unauthorized' }; break;
+        }
         result = await editPendingBrandApplication(req.query.id, JSON.parse(req.query.data));
         break;
       case 'setBrandAppSlots':
