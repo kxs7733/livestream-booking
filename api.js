@@ -188,7 +188,11 @@ router.get('/', async (req, res) => {
         break;
       }
       case 'toggleBrandPause':
-        if (!isInternal(req.session)) { result = { success: false, error: 'Unauthorized' }; break; }
+        // Called from both the brand's own dashboard (self-service pause/resume) and the
+        // internal dashboard — mixed, same as cancelBrandApplication.
+        if (!isInternal(req.session) && !(await isBrandOwner(req.session, req.query.id))) {
+          result = { success: false, error: 'Unauthorized' }; break;
+        }
         result = await toggleBrandPause(req.query.id);
         break;
       case 'increaseBrandAppSlots':
