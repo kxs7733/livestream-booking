@@ -29,6 +29,24 @@ if (!process.env.INTERNAL_PASSWORD) {
 }
 const INTERNAL_PASSWORD = process.env.INTERNAL_PASSWORD;
 
+if (!process.env.APP_SHARED_KEY) {
+  throw new Error('APP_SHARED_KEY env var is not set — refusing to start without an API gate');
+}
+const APP_SHARED_KEY = process.env.APP_SHARED_KEY;
+
+// Blanket gate: every action below requires this shared key, except the Telegram webhook
+// (Telegram's own servers call that one directly and can't send our custom header). This stops
+// casual/direct access to the API (e.g. pasting an action URL into a browser) — it is NOT a
+// substitute for real per-user authentication, since the key is visible to anyone who inspects
+// the live page's own network requests. Real per-account auth is tracked separately.
+router.use((req, res, next) => {
+  if (req.path === '/telegram-webhook') return next();
+  if (req.headers['x-app-key'] !== APP_SHARED_KEY) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+  next();
+});
+
 // ─── Utilities ─────────────────────────────────────────────────────────────────
 
 function getCurrentMonthStr() {

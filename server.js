@@ -2,6 +2,7 @@ require('dotenv').config();
 const express = require('express');
 const compression = require('compression');
 const path = require('path');
+const fs = require('fs');
 const cron = require('node-cron');
 const app = express();
 
@@ -31,9 +32,15 @@ app.get('/bulk_brand_application_upload_template.xlsx', (req, res) => {
   res.sendFile(path.join(__dirname, 'bulk_brand_application_upload_template.xlsx'));
 });
 
-// Serve main app for root
+// Serve main app for root — inject the shared API key from env at request time, so the real
+// value is never committed to the (public-history) git repo, only a placeholder is.
+const INDEX_HTML_PATH = path.join(__dirname, 'shopee-live-creator-match-supabase.html');
 app.get('/', (req, res) => {
-  res.sendFile(path.join(__dirname, 'shopee-live-creator-match-supabase.html'));
+  fs.readFile(INDEX_HTML_PATH, 'utf8', (err, html) => {
+    if (err) return res.status(500).send('Failed to load page');
+    res.set('Content-Type', 'text/html');
+    res.send(html.replace('__APP_SHARED_KEY__', process.env.APP_SHARED_KEY));
+  });
 });
 
 // Schedule hourly sync of managed sellers/affiliates (every hour at :05 past)
@@ -41,7 +48,8 @@ cron.schedule('5 * * * *', async () => {
   console.log('[CRON] Starting hourly sync of managed data...');
   try {
     const result = await fetch(`http://localhost:${PORT}/api/syncManagedData`, {
-      method: 'POST'
+      method: 'POST',
+      headers: { 'X-App-Key': process.env.APP_SHARED_KEY }
     }).then(r => r.json());
     console.log('[CRON] Sync complete:', result);
   } catch (err) {
@@ -54,7 +62,8 @@ cron.schedule('0 2 * * *', async () => {
   console.log('[CRON] Starting daily Google Sheets sync...');
   try {
     const result = await fetch(`http://localhost:${PORT}/api/sync-google-sheets`, {
-      method: 'POST'
+      method: 'POST',
+      headers: { 'X-App-Key': process.env.APP_SHARED_KEY }
     }).then(r => r.json());
     console.log('[CRON] Google Sheets sync complete:', result);
   } catch (err) {
