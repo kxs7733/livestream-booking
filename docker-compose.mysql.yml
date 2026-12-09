@@ -1,0 +1,34 @@
+# Local MySQL for the Supabase -> MySQL migration (dev/validation only).
+# This is NOT used for deployment — the app itself still runs via `npm start`, outside Docker,
+# pointed at this container. The separate docker-compose.yml (GCP branch only) is for deploying
+# the app container itself and is unrelated to this file.
+#
+# Usage:
+#   docker compose -f docker-compose.mysql.yml up -d
+#   docker compose -f docker-compose.mysql.yml down          # stop, keep data
+#   docker compose -f docker-compose.mysql.yml down -v       # stop and wipe data (fresh schema re-import)
+#
+# schema.mysql.sql auto-applies only on first run (empty data volume). After the first run,
+# changing it has no effect until you `down -v` and start again.
+services:
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-rootpass}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-livestream_booking}
+      MYSQL_USER: ${MYSQL_USER:-livestream}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-devpassword}
+    ports:
+      - "${MYSQL_PORT:-3306}:3306"
+    volumes:
+      - mysql_dev_data:/var/lib/mysql
+      - ./schema.mysql.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-p${MYSQL_ROOT_PASSWORD:-rootpass}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  mysql_dev_data:
