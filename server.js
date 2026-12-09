@@ -43,33 +43,43 @@ app.get('/', (req, res) => {
   });
 });
 
-// Schedule hourly sync of managed sellers/affiliates (every hour at :05 past)
-cron.schedule('5 * * * *', async () => {
-  console.log('[CRON] Starting hourly sync of managed data...');
-  try {
-    const result = await fetch(`http://localhost:${PORT}/api/syncManagedData`, {
-      method: 'POST',
-      headers: { 'X-App-Key': process.env.APP_SHARED_KEY }
-    }).then(r => r.json());
-    console.log('[CRON] Sync complete:', result);
-  } catch (err) {
-    console.error('[CRON] Sync failed:', err.message);
-  }
-});
+// Only one environment should run these during the Railway/GCP parallel-running period, or the
+// hourly/daily syncs double up. Defaults to enabled (unset = true) so this is a safe no-op on
+// Railway until a TEST/secondary environment explicitly sets CRON_ENABLED=false.
+const CRON_ENABLED = process.env.CRON_ENABLED !== 'false';
 
-// Schedule daily sync to Google Sheets (every day at 2:00 AM)
-cron.schedule('0 2 * * *', async () => {
-  console.log('[CRON] Starting daily Google Sheets sync...');
-  try {
-    const result = await fetch(`http://localhost:${PORT}/api/sync-google-sheets`, {
-      method: 'POST',
-      headers: { 'X-App-Key': process.env.APP_SHARED_KEY }
-    }).then(r => r.json());
-    console.log('[CRON] Google Sheets sync complete:', result);
-  } catch (err) {
-    console.error('[CRON] Google Sheets sync failed:', err.message);
-  }
-});
+if (CRON_ENABLED) {
+  // Schedule hourly sync of managed sellers/affiliates (every hour at :05 past, Asia/Singapore —
+  // explicit now instead of relying on whatever timezone the container defaults to)
+  cron.schedule('5 * * * *', async () => {
+    console.log('[CRON] Starting hourly sync of managed data...');
+    try {
+      const result = await fetch(`http://localhost:${PORT}/api/syncManagedData`, {
+        method: 'POST',
+        headers: { 'X-App-Key': process.env.APP_SHARED_KEY }
+      }).then(r => r.json());
+      console.log('[CRON] Sync complete:', result);
+    } catch (err) {
+      console.error('[CRON] Sync failed:', err.message);
+    }
+  }, { timezone: 'Asia/Singapore' });
+
+  // Schedule daily sync to Google Sheets (every day at 2:00 AM Asia/Singapore)
+  cron.schedule('0 2 * * *', async () => {
+    console.log('[CRON] Starting daily Google Sheets sync...');
+    try {
+      const result = await fetch(`http://localhost:${PORT}/api/sync-google-sheets`, {
+        method: 'POST',
+        headers: { 'X-App-Key': process.env.APP_SHARED_KEY }
+      }).then(r => r.json());
+      console.log('[CRON] Google Sheets sync complete:', result);
+    } catch (err) {
+      console.error('[CRON] Google Sheets sync failed:', err.message);
+    }
+  }, { timezone: 'Asia/Singapore' });
+} else {
+  console.log('[CRON] Disabled on this environment (CRON_ENABLED=false) — not registering hourly/daily jobs.');
+}
 
 app.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
