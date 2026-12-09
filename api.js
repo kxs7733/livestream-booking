@@ -2100,18 +2100,26 @@ router.post('/configTable/delete', async (req, res) => {
 
 // ─── Google Sheets Sync ────────────────────────────────────────────────────
 
-const SHEET_ID = '170ruk_B9l3sLvxYCtMDNgpM6ncxqCyPhyVyuvvmzSXI';
+// Falls back to the original hardcoded id if DAILY_BACKUP_SHEET_ID isn't set — safe no-op on
+// Railway until/unless it's explicitly configured there too (e.g. a separate GCP TEST sheet).
+const SHEET_ID = process.env.DAILY_BACKUP_SHEET_ID || '170ruk_B9l3sLvxYCtMDNgpM6ncxqCyPhyVyuvvmzSXI';
 const ARCHIVE_SHEET_ID = process.env.ARCHIVE_SHEET_ID;
 const getGoogleSheetsClient = async () => {
+  const scopes = ['https://www.googleapis.com/auth/spreadsheets'];
+  // Prefer a mounted credential file (GCP's recommended pattern) when configured; otherwise fall
+  // back to the JSON-blob env var Railway already uses today — same code, platform-appropriate
+  // credential source, neither deployment's current setup needs to change to adopt the other.
+  const keyFile = process.env.GOOGLE_SERVICE_ACCOUNT_KEY_FILE;
+  if (keyFile) {
+    const auth = new google.auth.GoogleAuth({ keyFile, scopes });
+    return google.sheets({ version: 'v4', auth });
+  }
   const credentialsJson = process.env.GOOGLE_SERVICE_ACCOUNT_KEY;
   if (!credentialsJson) {
-    throw new Error('GOOGLE_SERVICE_ACCOUNT_KEY environment variable not set');
+    throw new Error('Neither GOOGLE_SERVICE_ACCOUNT_KEY_FILE nor GOOGLE_SERVICE_ACCOUNT_KEY is set');
   }
   const credentials = JSON.parse(credentialsJson);
-  const auth = new google.auth.GoogleAuth({
-    credentials,
-    scopes: ['https://www.googleapis.com/auth/spreadsheets']
-  });
+  const auth = new google.auth.GoogleAuth({ credentials, scopes });
   return google.sheets({ version: 'v4', auth });
 };
 
