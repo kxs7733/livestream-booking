@@ -188,7 +188,7 @@ function uploadBriefFile(fileName, base64Data, mimeType) {
 const BRIEF_FOLDER_ID = '11ab4D7G4Lx2m84NmQslTNxIWM_XhN9Eb';
 
 // Telegram Bot Token — replace with your bot token from @BotFather
-const TELEGRAM_BOT_TOKEN = '8527763047:AAG0pCj2YZurmmucqUC3z9r2p1Zt2NqQP6I';
+const TELEGRAM_BOT_TOKEN = ''; // Dead code, no live caller (see CLAUDE.md) - token removed and revoked 2026-12-09, was never read from an env var here
 
 // Internal team dashboard password
 const INTERNAL_PASSWORD = 'shopeelive2025';
