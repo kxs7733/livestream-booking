@@ -6,7 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
-const { db, supabase } = require('./lib/db');
+const { db, snakeToCamel, toSnake } = require('./lib/db');
 const { hashPin, randomUUID } = require('./lib/auth');
 const { sendEmail } = require('./lib/email');
 const {
@@ -1827,12 +1827,7 @@ async function sendRescheduleEmailToInternalTeam(creatorApp, oldDate, oldStartTi
 
 async function getSyncAlertTelegramUsername() {
   try {
-    const { data } = await supabase
-      .from('business_mapping_values')
-      .select('code')
-      .eq('type', 'SyncAlertsPIC')
-      .eq('active', 'ACTIVE')
-      .single();
+    const data = await db.findOne('business_mapping_values', { type: 'SyncAlertsPIC', active: 'ACTIVE' });
     return data?.code || null;
   } catch (err) {
     console.warn('[getSyncAlertTelegramUsername] Could not fetch config:', err.message);
@@ -1843,13 +1838,8 @@ async function getSyncAlertTelegramUsername() {
 // Public, unauthenticated — read by the login/landing page before any login attempt
 async function getLoginBanner() {
   try {
-    const { data } = await supabase
-      .from('business_mapping_values')
-      .select('description')
-      .eq('type', 'LoginBanner')
-      .eq('active', 'ACTIVE')
-      .limit(1);
-    return data?.[0]?.description ? { message: data[0].description } : null;
+    const rows = await db.where('business_mapping_values', { type: 'LoginBanner', active: 'ACTIVE' });
+    return rows[0]?.description ? { message: rows[0].description } : null;
   } catch (err) {
     console.warn('[getLoginBanner] Could not fetch banner:', err.message);
     return null;
@@ -1901,22 +1891,14 @@ async function syncManagedData() {
     const syncTable = async (table, key, rows) => {
       const BATCH = 500;
       for (let i = 0; i < rows.length; i += BATCH) {
-        const batch = rows.slice(i, i + BATCH);
-        const { error } = await supabase.from(table).upsert(batch, { onConflict: key });
-        if (error) throw new Error(`Upsert ${table}: ${error.message}`);
+        await db.upsertMany(table, rows.slice(i, i + BATCH), key);
       }
       const freshKeys = new Set(rows.map(r => r[key]));
-      const existing = [];
-      for (let page = 0; ; page++) {
-        const { data, error } = await supabase.from(table).select(key).range(page * BATCH, (page + 1) * BATCH - 1);
-        if (error) throw new Error(`Read ${table}: ${error.message}`);
-        existing.push(...(data || []));
-        if (!data || data.length < BATCH) break;
-      }
-      const stale = existing.map(r => r[key]).filter(k => !freshKeys.has(k));
+      const camelKey = snakeToCamel(key);
+      const existing = await db.all(table);
+      const stale = existing.map(r => r[camelKey]).filter(k => !freshKeys.has(k));
       for (let i = 0; i < stale.length; i += BATCH) {
-        const { error } = await supabase.from(table).delete().in(key, stale.slice(i, i + BATCH));
-        if (error) throw new Error(`Prune ${table}: ${error.message}`);
+        await db.deleteWhere(table, { [camelKey]: { in: stale.slice(i, i + BATCH) } });
       }
       return rows.length;
     };
@@ -1955,9 +1937,8 @@ router.post('/syncManagedData', async (req, res) => {
 router.get('/configTable', async (req, res) => {
   if (!isInternal(req.session)) return res.status(401).json({ error: 'Unauthorized' });
   try {
-    const { data, error } = await supabase.from('business_mapping_values').select('*');
-    if (error) throw error;
-    res.json({ success: true, data: data || [] });
+    const data = await db.all('business_mapping_values');
+    res.json({ success: true, data });
   } catch (err) {
     console.error('[GET /configTable]', err.message);
     res.status(500).json({ error: err.message });
@@ -1968,12 +1949,10 @@ router.post('/configTable/add', async (req, res) => {
   if (!isInternal(req.session)) return res.status(401).json({ error: 'Unauthorized' });
   try {
     const { type, code, description, active } = req.body;
-    const { data, error } = await supabase
-      .from('business_mapping_values')
-      .insert([{ type, code, description, active }])
-      .select();
-    if (error) throw error;
-    res.json({ success: true, data: data?.[0] });
+    // The returned row from the original insert().select() was never actually read by the
+    // frontend (it reloads the whole table right after) — confirmed before dropping it.
+    await db.insert('business_mapping_values', { type, code, description, active });
+    res.json({ success: true });
   } catch (err) {
     console.error('[POST /configTable/add]', err.message);
     res.status(500).json({ error: err.message });
@@ -1984,13 +1963,8 @@ router.post('/configTable/update', async (req, res) => {
   if (!isInternal(req.session)) return res.status(401).json({ error: 'Unauthorized' });
   try {
     const { id, type, code, description, active } = req.body;
-    const { data, error } = await supabase
-      .from('business_mapping_values')
-      .update({ type, code, description, active })
-      .eq('id', id)
-      .select();
-    if (error) throw error;
-    res.json({ success: true, data: data?.[0] });
+    await db.updateById('business_mapping_values', id, { type, code, description, active });
+    res.json({ success: true });
   } catch (err) {
     console.error('[POST /configTable/update]', err.message);
     res.status(500).json({ error: err.message });
@@ -2001,11 +1975,7 @@ router.post('/configTable/delete', async (req, res) => {
   if (!isInternal(req.session)) return res.status(401).json({ error: 'Unauthorized' });
   try {
     const { id } = req.body;
-    const { error } = await supabase
-      .from('business_mapping_values')
-      .delete()
-      .eq('id', id);
-    if (error) throw error;
+    await db.deleteById('business_mapping_values', id);
     res.json({ success: true });
   } catch (err) {
     console.error('[POST /configTable/delete]', err.message);
@@ -2112,25 +2082,6 @@ const syncToGoogleSheets = async () => {
   }
 };
 
-// Supabase/PostgREST caps unpaginated selects at 1000 rows — page through count+range
-// so a large backlog (e.g. the first catch-up run) never gets silently truncated.
-async function fetchAllRowsPaginated(buildCountQ, buildPageQ) {
-  const { count, error: countErr } = await buildCountQ();
-  if (countErr) throw new Error(countErr.message);
-  if (!count) return [];
-  const PAGE = 1000;
-  const numPages = Math.ceil(count / PAGE);
-  const results = await Promise.all(
-    Array.from({ length: numPages }, (_, i) => buildPageQ(i * PAGE, (i + 1) * PAGE - 1))
-  );
-  const rows = [];
-  for (const { data, error } of results) {
-    if (error) throw new Error(error.message);
-    rows.push(...(data || []));
-  }
-  return rows;
-}
-
 // Shared lookup: which brand/creator/reschedule rows qualify as "old" at a given cutoff.
 // Read-only — used by both the preview and export steps so they always agree on what "old" means.
 async function findArchiveCandidates(months) {
@@ -2139,24 +2090,15 @@ async function findArchiveCandidates(months) {
   const cutoffMonthStr = cutoffDate.getFullYear() + '-' + String(cutoffDate.getMonth() + 1).padStart(2, '0');
   const cutoffDateStr = cutoffDate.toISOString().split('T')[0];
 
-  const oldBrandApps = await fetchAllRowsPaginated(
-    () => supabase.from('brand_applications').select('*', { count: 'exact', head: true }).lt('month', cutoffMonthStr),
-    (from, to) => supabase.from('brand_applications').select('*').lt('month', cutoffMonthStr).range(from, to)
-  );
-  const oldCreatorApps = await fetchAllRowsPaginated(
-    () => supabase.from('creator_applications').select('*', { count: 'exact', head: true }).lt('stream_date', cutoffDateStr),
-    (from, to) => supabase.from('creator_applications').select('*').lt('stream_date', cutoffDateStr).range(from, to)
-  );
+  const oldBrandApps = await db.where('brand_applications', { month: { lt: cutoffMonthStr } });
+  const oldCreatorApps = await db.where('creator_applications', { streamDate: { lt: cutoffDateStr } });
 
   const oldCreatorAppIds = oldCreatorApps.map(a => a.id);
   let oldRescheduleHistory = [];
   const ID_CHUNK = 500;
   for (let i = 0; i < oldCreatorAppIds.length; i += ID_CHUNK) {
     const chunk = oldCreatorAppIds.slice(i, i + ID_CHUNK);
-    const rows = await fetchAllRowsPaginated(
-      () => supabase.from('reschedule_history').select('*', { count: 'exact', head: true }).in('creator_application_id', chunk),
-      (from, to) => supabase.from('reschedule_history').select('*').in('creator_application_id', chunk).range(from, to)
-    );
+    const rows = await db.where('reschedule_history', { creatorApplicationId: { in: chunk } });
     oldRescheduleHistory.push(...rows);
   }
 
@@ -2173,19 +2115,18 @@ async function previewArchiveCandidates(months) {
   const cutoffMonthStr = cutoffDate.getFullYear() + '-' + String(cutoffDate.getMonth() + 1).padStart(2, '0');
   const cutoffDateStr = cutoffDate.toISOString().split('T')[0];
 
-  const { count: brandCount } = await supabase.from('brand_applications').select('*', { count: 'exact', head: true }).lt('month', cutoffMonthStr);
+  const brandCount = await db.count('brand_applications', { month: { lt: cutoffMonthStr } });
 
-  const oldCreatorIds = await fetchAllRowsPaginated(
-    () => supabase.from('creator_applications').select('*', { count: 'exact', head: true }).lt('stream_date', cutoffDateStr),
-    (from, to) => supabase.from('creator_applications').select('id').lt('stream_date', cutoffDateStr).range(from, to)
-  );
+  // Not using a column-selecting query here (the old Supabase version selected `id` only to
+  // stay cheap) — db.where() always does SELECT * — acceptable at this app's scale (a few
+  // thousand rows/month) but worth knowing if this preview ever needs to get cheaper again.
+  const oldCreatorIds = await db.where('creator_applications', { streamDate: { lt: cutoffDateStr } });
 
   let rescheduleCount = 0;
   const ID_CHUNK = 500;
   for (let i = 0; i < oldCreatorIds.length; i += ID_CHUNK) {
     const chunk = oldCreatorIds.slice(i, i + ID_CHUNK).map(r => r.id);
-    const { count } = await supabase.from('reschedule_history').select('*', { count: 'exact', head: true }).in('creator_application_id', chunk);
-    rescheduleCount += count || 0;
+    rescheduleCount += await db.count('reschedule_history', { creatorApplicationId: { in: chunk } });
   }
 
   return {
@@ -2318,8 +2259,7 @@ async function deleteArchivedApplications(ids) {
   async function deleteByIdsChunked(table, ids) {
     for (let i = 0; i < ids.length; i += ID_CHUNK) {
       const chunk = ids.slice(i, i + ID_CHUNK);
-      const { error } = await supabase.from(table).delete().in('id', chunk);
-      if (error) throw new Error(`Delete ${table}: ${error.message}`);
+      await db.deleteWhere(table, { id: { in: chunk } });
     }
   }
 
@@ -2353,8 +2293,11 @@ router.post('/sync-google-sheets', async (req, res) => {
 
 async function getInternalTeam() {
   try {
-    const { data } = await supabase.from('internal_team').select('*').order('created_at', { ascending: false });
-    return { success: true, data: data || [] };
+    const data = await db.all('internal_team');
+    data.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+    // The frontend reads raw snake_case keys (e.g. row.send_notif) for this table — convert
+    // back on the way out instead of switching that contract to camelCase.
+    return { success: true, data: data.map(toSnake) };
   } catch (err) {
     return { success: false, error: err.message };
   }
@@ -2362,13 +2305,12 @@ async function getInternalTeam() {
 
 async function addInternalTeamMember(memberData) {
   try {
-    const { error } = await supabase.from('internal_team').insert({
+    await db.insert('internal_team', {
       id: memberData.id,
       email: memberData.email,
-      send_notif: memberData.send_notif === true || memberData.send_notif === 'true',
-      created_at: new Date().toISOString()
+      sendNotif: memberData.send_notif === true || memberData.send_notif === 'true',
+      createdAt: new Date().toISOString(),
     });
-    if (error) throw error;
     return { success: true };
   } catch (err) {
     return { success: false, error: err.message };
@@ -2377,8 +2319,9 @@ async function addInternalTeamMember(memberData) {
 
 async function updateInternalTeamMember(id, updates) {
   try {
-    const { error } = await supabase.from('internal_team').update(updates).eq('id', id);
-    if (error) throw error;
+    // `updates` arrives as the raw snake_case client object (e.g. {id, email, send_notif}) —
+    // toCamel/toSnake are no-ops on keys with no case to convert, so this round-trips fine.
+    await db.updateById('internal_team', id, updates);
     return { success: true };
   } catch (err) {
     return { success: false, error: err.message };
@@ -2387,8 +2330,7 @@ async function updateInternalTeamMember(id, updates) {
 
 async function deleteInternalTeamMember(id) {
   try {
-    const { error } = await supabase.from('internal_team').delete().eq('id', id);
-    if (error) throw error;
+    await db.deleteById('internal_team', id);
     return { success: true };
   } catch (err) {
     return { success: false, error: err.message };
@@ -2400,26 +2342,29 @@ async function deleteInternalTeamMember(id) {
 async function searchBrandAppsForBriefReupload(query) {
   try {
     const currentMonth = getCurrentMonthStr();
-    let q = supabase.from('brand_applications')
-      .select('id, shop_name, brand_name, month, status, livestream_brief')
-      .in('status', ['approved', 'pending'])
-      .gte('month', currentMonth);
+    const rows = await db.where('brand_applications', {
+      status: { in: ['approved', 'pending'] },
+      month: { gte: currentMonth },
+    });
 
+    let matches = rows;
     if (query && query.trim()) {
       const cleanQuery = query.toLowerCase().trim();
-      const { data, error } = await q;
-      if (error) throw error;
-      const filtered = (data || []).filter(app =>
-        (app.shop_name && app.shop_name.toLowerCase().includes(cleanQuery)) ||
-        (app.brand_name && app.brand_name.toLowerCase().includes(cleanQuery)) ||
+      matches = rows.filter(app =>
+        (app.shopName && app.shopName.toLowerCase().includes(cleanQuery)) ||
+        (app.brandName && app.brandName.toLowerCase().includes(cleanQuery)) ||
         (app.id && app.id.toLowerCase().includes(cleanQuery))
       );
-      return { success: true, data: filtered };
     }
 
-    const { data, error } = await q;
-    if (error) throw error;
-    return { success: true, data: data || [] };
+    // Only return the columns the original query selected — db.where() always does SELECT *
+    // internally, and this response shouldn't carry the seller PIC's contact fields along for
+    // the ride just because the query layer underneath happens to fetch them.
+    const data = matches.map(app => ({
+      id: app.id, shop_name: app.shopName, brand_name: app.brandName,
+      month: app.month, status: app.status, livestream_brief: app.livestreamBrief,
+    }));
+    return { success: true, data };
   } catch (err) {
     return { success: false, error: err.message };
   }
@@ -2427,10 +2372,7 @@ async function searchBrandAppsForBriefReupload(query) {
 
 async function updateBriefLink(appId, briefUrl) {
   try {
-    const { error } = await supabase.from('brand_applications')
-      .update({ livestream_brief: briefUrl })
-      .eq('id', appId);
-    if (error) throw error;
+    await db.updateById('brand_applications', appId, { livestreamBrief: briefUrl });
     return { success: true };
   } catch (err) {
     return { success: false, error: err.message };
@@ -2453,17 +2395,12 @@ async function updateShopId(oldShopId, newShopId) {
 
   await db.updateById('sellers', oldShopId, { id: newShopId });
 
-  const [res1, res2] = await Promise.all([
-    supabase.from('brand_applications').update({ shop_id: newShopId }).eq('shop_id', oldShopId),
-    supabase.from('brand_applications').update({ brand_id: newShopId }).eq('brand_id', oldShopId),
+  await Promise.all([
+    db.updateManyWhere('brand_applications', { shopId: oldShopId }, { shopId: newShopId }),
+    db.updateManyWhere('brand_applications', { brandId: oldShopId }, { brandId: newShopId }),
   ]);
-  if (res1.error) throw new Error(res1.error.message);
-  if (res2.error) throw new Error(res2.error.message);
 
-  const { count } = await supabase
-    .from('brand_applications')
-    .select('*', { count: 'exact', head: true })
-    .eq('shop_id', newShopId);
+  const count = await db.count('brand_applications', { shopId: newShopId });
 
   return { success: true, brandAppsUpdated: count || 0 };
 }
@@ -2482,14 +2419,10 @@ async function updateAffiliateId(oldAffiliateId, newAffiliateId) {
 
   await db.updateById('affiliates', oldAffiliateId, { id: newAffiliateId });
 
-  const { data: updatedCAs, error: caErr } = await supabase
-    .from('creator_applications')
-    .update({ creator_id: newAffiliateId })
-    .eq('creator_id', oldAffiliateId)
-    .select('id');
-  if (caErr) throw new Error(caErr.message);
+  const creatorAppsUpdated = await db.count('creator_applications', { creatorId: oldAffiliateId });
+  await db.updateManyWhere('creator_applications', { creatorId: oldAffiliateId }, { creatorId: newAffiliateId });
 
-  return { success: true, creatorAppsUpdated: (updatedCAs || []).length };
+  return { success: true, creatorAppsUpdated };
 }
 
 module.exports = router;
