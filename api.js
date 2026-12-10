@@ -68,7 +68,7 @@ async function createSession(role, identity) {
 
 async function destroySession(token) {
   if (!token) return;
-  await db.client.from('sessions').delete().eq('token', String(token));
+  await db.deleteWhere('sessions', { token: String(token) });
 }
 
 async function logout(token) {
@@ -130,8 +130,13 @@ router.use(async (req, res, next) => {
   if (!token) {
     return res.status(401).json({ success: false, error: 'Please log in.', sessionExpired: true });
   }
-  const { data, error } = await db.client.from('sessions').select('role, identity, expires_at').eq('token', String(token)).maybeSingle();
-  if (error || !data || new Date(data.expires_at) < new Date()) {
+  let data;
+  try {
+    data = await db.findOne('sessions', { token: String(token) });
+  } catch (e) {
+    data = null;
+  }
+  if (!data || new Date(data.expiresAt) < new Date()) {
     return res.status(401).json({ success: false, error: 'Session expired. Please log in again.', sessionExpired: true });
   }
   req.session = { role: data.role, identity: data.identity };
@@ -459,83 +464,24 @@ async function getAllData(session, allMonths, pastMonths) {
   const sellers = sellersRaw.map(({ pinHash, pinSalt, ...rest }) => rest);
   const affiliates = affiliatesRaw.map(({ pinHash, pinSalt, ...rest }) => rest);
 
-  // Fetch all rows for a table in parallel pages (get count first, then all pages simultaneously)
-  const PAGE = 1000;
-  async function fetchAllParallel(buildCountQ, buildPageQ) {
-    const { count, error: countErr } = await buildCountQ();
-    if (countErr) throw new Error(countErr.message);
-    if (!count) return [];
-    const numPages = Math.ceil(count / PAGE);
-    const results = await Promise.all(
-      Array.from({ length: numPages }, (_, i) => buildPageQ(i * PAGE, (i + 1) * PAGE - 1))
-    );
-    const rows = [];
-    for (const { data, error } of results) {
-      if (error) throw new Error(error.message);
-      rows.push(...(data || []));
-    }
-    return rows;
-  }
-
   // Brand applications and creator applications fetched in parallel
-  const [baRaw, caRaw] = await Promise.all([
-    fetchAllParallel(
-      () => {
-        let q = db.client.from('brand_applications').select('*', { count: 'exact', head: true });
-        if (filterMonth) q = q.gte('month', filterMonth);
-        return q;
-      },
-      (from, to) => {
-        let q = db.client.from('brand_applications').select('*').range(from, to);
-        if (filterMonth) q = q.gte('month', filterMonth);
-        return q;
-      }
-    ),
-    fetchAllParallel(
-      () => {
-        let q = db.client.from('creator_applications').select('*', { count: 'exact', head: true });
-        if (filterMonth) q = q.gte('stream_date', filterMonth + '-01');
-        return q;
-      },
-      (from, to) => {
-        let q = db.client.from('creator_applications').select('*').range(from, to);
-        if (filterMonth) q = q.gte('stream_date', filterMonth + '-01');
-        return q;
-      }
-    ),
+  const [brandApplications, creatorApplications] = await Promise.all([
+    db.where('brand_applications', filterMonth ? { month: { gte: filterMonth } } : {}),
+    db.where('creator_applications', filterMonth ? { streamDate: { gte: filterMonth + '-01' } } : {}),
   ]);
-
-  const brandApplications = baRaw.map(row => {
-    const obj = {};
-    for (const [k, v] of Object.entries(row)) obj[snakeToCamelLocal(k)] = v;
-    return obj;
-  });
-  const creatorApplications = caRaw.map(row => {
-    const obj = {};
-    for (const [k, v] of Object.entries(row)) obj[snakeToCamelLocal(k)] = v;
-    return obj;
-  });
 
   // reschedule_history scoped to the creator applications actually being loaded, instead of
   // the whole table — anything tied to a CA outside this window is never displayed anyway
   // (getLatestRescheduleHistory only ever looks up rows for CAs that are in state.creatorApplications),
   // and the whole-table fetch would keep growing every month forever, same as the old unbounded toggle.
-  const caIds = caRaw.map(r => r.id);
-  const rescheduleHistoryRaw = [];
+  const caIds = creatorApplications.map(r => r.id);
+  const rescheduleHistory = [];
   const ID_CHUNK = 500;
   for (let i = 0; i < caIds.length; i += ID_CHUNK) {
     const chunk = caIds.slice(i, i + ID_CHUNK);
-    const rows = await fetchAllParallel(
-      () => db.client.from('reschedule_history').select('*', { count: 'exact', head: true }).in('creator_application_id', chunk),
-      (from, to) => db.client.from('reschedule_history').select('*').in('creator_application_id', chunk).range(from, to)
-    );
-    rescheduleHistoryRaw.push(...rows);
+    const rows = await db.where('reschedule_history', { creatorApplicationId: { in: chunk } });
+    rescheduleHistory.push(...rows);
   }
-  const rescheduleHistory = rescheduleHistoryRaw.map(row => {
-    const obj = {};
-    for (const [k, v] of Object.entries(row)) obj[snakeToCamelLocal(k)] = v;
-    return obj;
-  });
 
   const full = { sellers, affiliates, slots: [], bookings: [], brandApplications, creatorApplications, managedSellers, managedAffiliates, businessMappingValues, rescheduleHistory };
 
@@ -595,10 +541,6 @@ async function getAllData(session, allMonths, pastMonths) {
 
   // Unrecognized role — deny by default rather than fall through to the full dataset.
   return { sellers: [], affiliates: [], slots: [], bookings: [], brandApplications: [], creatorApplications: [], managedSellers: [], managedAffiliates: [], businessMappingValues: [], rescheduleHistory: [], slotCounts: {} };
-}
-
-function snakeToCamelLocal(s) {
-  return s.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
 }
 
 // ─── Simple CRUD ──────────────────────────────────────────────────────────────
@@ -674,24 +616,19 @@ async function addCreatorApplication(data) {
   const timeslots = Array.isArray(data.timeslots) ? data.timeslots : [];
 
   // Fetch brand app to determine capacity limit (seller site = 1, creator site = 2)
-  const { data: brandAppRow } = await db.client
-    .from('brand_applications')
-    .select('seller_site_required')
-    .eq('id', String(data.brandApplicationId))
-    .single();
-  const slotCapacity = String(brandAppRow?.seller_site_required) === 'true' ? 1 : 2;
+  const brandAppRow = await db.findById('brand_applications', String(data.brandApplicationId));
+  const slotCapacity = String(brandAppRow?.sellerSiteRequired) === 'true' ? 1 : 2;
 
   // Fetch existing rows for this brand application to check conflicts
-  const { data: existing } = await db.client
-    .from('creator_applications')
-    .select('creator_id, stream_date, stream_time, stream_end_date, stream_end_time, status')
-    .eq('brand_application_id', String(data.brandApplicationId))
-    .not('status', 'in', '("rejected","cancelled")');
+  const existing = await db.where('creator_applications', {
+    brandApplicationId: String(data.brandApplicationId),
+    status: { notIn: ['rejected', 'cancelled'] },
+  });
 
-  const allRows = (existing || []).map(r => ({
-    creatorId: r.creator_id,
-    streamDate: r.stream_date, streamTime: r.stream_time,
-    streamEndDate: r.stream_end_date, streamEndTime: r.stream_end_time,
+  const allRows = existing.map(r => ({
+    creatorId: r.creatorId,
+    streamDate: r.streamDate, streamTime: r.streamTime,
+    streamEndDate: r.streamEndDate, streamEndTime: r.streamEndTime,
   }));
   const sameCreatorRows = allRows.filter(r => String(r.creatorId) === String(data.creatorId));
   const otherCreatorRows = allRows.filter(r => String(r.creatorId) !== String(data.creatorId));
@@ -756,15 +693,13 @@ async function cancelBrandApplication(id, cancelReason) {
   sendCancellationEmail_BrandApp(brandApp, cancelReason || '').catch(console.error);
 
   // Cascade: cancel linked creator apps
-  const { data: caRows } = await db.client
-    .from('creator_applications')
-    .select('*')
-    .eq('brand_application_id', String(id))
-    .not('status', 'in', '("rejected","cancelled")');
+  const caRows = await db.where('creator_applications', {
+    brandApplicationId: String(id),
+    status: { notIn: ['rejected', 'cancelled'] },
+  });
 
   let cancelledCount = 0;
-  for (const rawRow of (caRows || [])) {
-    const ca = snakeToCamelObj(rawRow);
+  for (const ca of caRows) {
     await db.updateById('creator_applications', ca.id, { status: 'cancelled', cancelReason: cancelReason || '', cancelledAt: now });
     sendCancellationEmail_CreatorApp(ca, brandApp, cancelReason || '').catch(console.error);
     sendCancellationNotification_CreatorApp(ca, cancelReason || '').catch(console.error);
@@ -1080,13 +1015,8 @@ async function rescheduleCreatorApplication(id, data, isInternal) {
   const needsApproval = !isInternal && daysUntilSlot <= 3 && !sameStartDate;
 
   if (needsApproval) {
-    const { data: existingPending } = await db.client
-      .from('reschedule_history')
-      .select('id')
-      .eq('creator_application_id', id)
-      .eq('status', 'pending')
-      .limit(1);
-    if (existingPending && existingPending.length) {
+    const pendingCount = await db.count('reschedule_history', { creatorApplicationId: id, status: 'pending' });
+    if (pendingCount > 0) {
       return { success: false, error: 'You already have a pending reschedule request awaiting approval.' };
     }
   }
@@ -1127,34 +1057,33 @@ async function rescheduleCreatorApplication(id, data, isInternal) {
   const shopId = brandApp ? String(brandApp.shopId || brandApp.brandId || '') : '';
   let baIdsForShop = [String(currentRow.brandApplicationId)];
   if (shopId) {
-    const { data: baRows } = await db.client.from('brand_applications').select('id').eq('shop_id', shopId);
-    if (baRows && baRows.length) baIdsForShop = baRows.map(r => String(r.id));
+    const baRows = await db.where('brand_applications', { shopId });
+    if (baRows.length) baIdsForShop = baRows.map(r => String(r.id));
   }
 
-  const { data: conflictRows } = await db.client
-    .from('creator_applications')
-    .select('id, creator_id, stream_date, stream_time, stream_end_date, stream_end_time, status')
-    .in('brand_application_id', baIdsForShop)
-    .not('status', 'in', '("rejected","cancelled")')
-    .neq('id', id);
+  const conflictRows = await db.where('creator_applications', {
+    brandApplicationId: { in: baIdsForShop },
+    status: { notIn: ['rejected', 'cancelled'] },
+    id: { neq: id },
+  });
 
   const newSlot = { date: data.newDate, startTime: data.newStartTime, endDate: data.newEndDate || data.newDate, endTime: data.newEndTime || '' };
   const slotCapacity = isSellerSite ? 1 : 2;
 
   const overlappingOtherCreatorIds = new Set(
-    (conflictRows || [])
-      .filter(r => String(r.creator_id) !== String(currentRow.creatorId) &&
-        timeslotsOverlap(newSlot, { date: r.stream_date, startTime: r.stream_time, endDate: r.stream_end_date, endTime: r.stream_end_time }))
-      .map(r => r.creator_id)
+    conflictRows
+      .filter(r => String(r.creatorId) !== String(currentRow.creatorId) &&
+        timeslotsOverlap(newSlot, { date: r.streamDate, startTime: r.streamTime, endDate: r.streamEndDate, endTime: r.streamEndTime }))
+      .map(r => r.creatorId)
   );
   if (overlappingOtherCreatorIds.size >= slotCapacity) {
     return { success: false, error: 'This timeslot is already fully booked. Please pick a different time.' };
   }
 
   // Self-conflict: same creator cannot reschedule to a slot they already have
-  for (const r of (conflictRows || [])) {
-    if (String(r.creator_id) === String(currentRow.creatorId) &&
-        timeslotsOverlap(newSlot, { date: r.stream_date, startTime: r.stream_time, endDate: r.stream_end_date, endTime: r.stream_end_time })) {
+  for (const r of conflictRows) {
+    if (String(r.creatorId) === String(currentRow.creatorId) &&
+        timeslotsOverlap(newSlot, { date: r.streamDate, startTime: r.streamTime, endDate: r.streamEndDate, endTime: r.streamEndTime })) {
       return { success: false, error: 'You already have another stream scheduled at the same time.' };
     }
   }
@@ -1247,16 +1176,15 @@ async function approveRescheduleRequest(historyId, force) {
   const shopId = brandApp ? String(brandApp.shopId || brandApp.brandId || '') : '';
   let baIdsForShop = [String(currentRow.brandApplicationId)];
   if (shopId) {
-    const { data: baRows } = await db.client.from('brand_applications').select('id').eq('shop_id', shopId);
-    if (baRows && baRows.length) baIdsForShop = baRows.map(r => String(r.id));
+    const baRows = await db.where('brand_applications', { shopId });
+    if (baRows.length) baIdsForShop = baRows.map(r => String(r.id));
   }
 
-  const { data: conflictRows } = await db.client
-    .from('creator_applications')
-    .select('id, creator_id, stream_date, stream_time, stream_end_date, stream_end_time, status')
-    .in('brand_application_id', baIdsForShop)
-    .not('status', 'in', '("rejected","cancelled")')
-    .neq('id', currentRow.id);
+  const conflictRows = await db.where('creator_applications', {
+    brandApplicationId: { in: baIdsForShop },
+    status: { notIn: ['rejected', 'cancelled'] },
+    id: { neq: currentRow.id },
+  });
 
   const newSlot = {
     date: historyRow.newStreamDate,
@@ -1267,10 +1195,10 @@ async function approveRescheduleRequest(historyId, force) {
   const slotCapacity = isSellerSite ? 1 : 2;
 
   const overlappingOtherCreatorIds = new Set(
-    (conflictRows || [])
-      .filter(r => String(r.creator_id) !== String(currentRow.creatorId) &&
-        timeslotsOverlap(newSlot, { date: r.stream_date, startTime: r.stream_time, endDate: r.stream_end_date, endTime: r.stream_end_time }))
-      .map(r => r.creator_id)
+    conflictRows
+      .filter(r => String(r.creatorId) !== String(currentRow.creatorId) &&
+        timeslotsOverlap(newSlot, { date: r.streamDate, startTime: r.streamTime, endDate: r.streamEndDate, endTime: r.streamEndTime }))
+      .map(r => r.creatorId)
   );
 
   if (overlappingOtherCreatorIds.size >= slotCapacity && !force) {
@@ -1437,12 +1365,12 @@ async function validateBrandLogin(shopId, shopName) {
 
 async function validateCreatorLogin(affiliateId, phone) {
   // Gate check — also pull the authoritative username from managed_affiliates
-  const { data: managedRows } = await db.client.from('managed_affiliates').select('affiliate_id, affiliate_name').eq('affiliate_id', String(affiliateId).trim().toLowerCase());
-  if (!managedRows || managedRows.length === 0) {
+  const managedRows = await db.where('managed_affiliates', { affiliateId: String(affiliateId).trim().toLowerCase() });
+  if (managedRows.length === 0) {
     return { success: false, error: 'Login Unavailable. Please contact Shopee Livestream Talent Management PIC - ' + (process.env.FALLBACK_PIC_NUMBER || '+65 9456 8465') + ' if you have any questions.' };
   }
 
-  const managedName = String(managedRows[0].affiliate_name || '').trim();
+  const managedName = String(managedRows[0].affiliateName || '').trim();
   if (!managedName) {
     return { success: false, error: 'Your account is not fully set up yet. Please contact Shopee Livestream Talent Management PIC - ' + (process.env.FALLBACK_PIC_NUMBER || '+65 9456 8465') + '.' };
   }
@@ -1457,7 +1385,7 @@ async function validateCreatorLogin(affiliateId, phone) {
     // Sync name from managed_affiliates if it has changed, cascade to all creator applications
     if (String(byId.name) !== managedName) {
       await db.updateById('affiliates', byId.id, { name: managedName });
-      await db.client.from('creator_applications').update({ creator_name: managedName, affiliate_username: managedName }).eq('creator_id', String(byId.id));
+      await db.updateWhere('creator_applications', 'creatorId', String(byId.id), { creatorName: managedName, affiliateUsername: managedName });
       byId.name = managedName;
     }
     const { pinHash, pinSalt, ...safeAffiliate } = byId;
@@ -1471,7 +1399,7 @@ async function validateInternalLogin(password, email) {
   if (String(password) !== INTERNAL_PASSWORD) return { success: false, error: 'Incorrect password. Please try again.' };
   if (!email || !String(email).trim()) return { success: false, error: 'Please enter your email.' };
   const emailStr = String(email).trim().toLowerCase();
-  const { data } = await db.client.from('internal_team').select('id, email').ilike('email', emailStr).maybeSingle();
+  const data = await db.findOne('internal_team', { email: { ilike: emailStr } });
   if (data) {
     const token = await createSession('internal', emailStr);
     return { success: true, member: { id: data.id, email: emailStr }, token };
@@ -1541,16 +1469,13 @@ async function updateSellerProfile(shopId, data) {
 
   if (data.name) {
     // Cascade name to brand_applications
-    await db.client
-      .from('brand_applications')
-      .update({ brand_name: data.name, shop_name: data.name })
-      .eq('brand_id', String(shopId));
+    await db.updateManyWhere('brand_applications', { brandId: String(shopId) }, { brandName: data.name, shopName: data.name });
 
     // Cascade name to creator_applications via brand_application_id
-    const { data: baRows } = await db.client.from('brand_applications').select('id').eq('brand_id', String(shopId));
-    if (baRows && baRows.length) {
+    const baRows = await db.where('brand_applications', { brandId: String(shopId) });
+    if (baRows.length) {
       const ids = baRows.map(r => r.id);
-      await db.client.from('creator_applications').update({ brand_name: data.name, shop_name: data.name }).in('brand_application_id', ids);
+      await db.updateManyWhere('creator_applications', { brandApplicationId: { in: ids } }, { brandName: data.name, shopName: data.name });
     }
   }
 
@@ -1585,14 +1510,14 @@ async function updateAffiliateProfile(affiliateId, data) {
 
   // Cascade to creator_applications
   const caUpdates = {};
-  if (data.id !== undefined)              caUpdates.creator_id = data.id;
-  if (data.name !== undefined)            caUpdates.creator_name = data.name;
+  if (data.id !== undefined)              caUpdates.creatorId = data.id;
+  if (data.name !== undefined)            caUpdates.creatorName = data.name;
   if (data.phone !== undefined)           caUpdates.phone = data.phone;
-  if (data.shippingAddress !== undefined) caUpdates.shipping_address = data.shippingAddress;
-  if (data.shippingPostalCode !== undefined) caUpdates.shipping_postal_code = data.shippingPostalCode;
+  if (data.shippingAddress !== undefined) caUpdates.shippingAddress = data.shippingAddress;
+  if (data.shippingPostalCode !== undefined) caUpdates.shippingPostalCode = data.shippingPostalCode;
   if (data.telegram !== undefined && data.telegram !== '') caUpdates.telegram = data.telegram;
   if (Object.keys(caUpdates).length) {
-    await db.client.from('creator_applications').update(caUpdates).eq('creator_id', String(affiliateId));
+    await db.updateWhere('creator_applications', 'creatorId', String(affiliateId), caUpdates);
   }
 
   // Rename telegram_users row if username changed (keeps chatId intact)
@@ -1600,7 +1525,7 @@ async function updateAffiliateProfile(affiliateId, data) {
     const oldClean = String(current.telegram || '').replace('@', '').toLowerCase();
     const newClean = String(data.telegram).replace('@', '').toLowerCase();
     if (oldClean && oldClean !== newClean) {
-      await db.client.from('telegram_users').update({ username: newClean }).eq('username', oldClean);
+      await db.updateWhere('telegram_users', 'username', oldClean, { username: newClean });
     }
   }
 
@@ -1708,8 +1633,8 @@ async function handleTelegramCallback(callback) {
 // ─── Email notification functions ─────────────────────────────────────────────
 
 async function getInternalTeamEmails() {
-  const { data } = await db.client.from('internal_team').select('email').eq('send_notif', true);
-  return (data || []).map(r => r.email).filter(Boolean);
+  const rows = await db.where('internal_team', { sendNotif: true });
+  return rows.map(r => r.email).filter(Boolean);
 }
 
 // ─── Email Helper (delegates to Google Apps Script) ──────────────────────
@@ -1898,16 +1823,6 @@ async function sendRescheduleEmailToInternalTeam(creatorApp, oldDate, oldStartTi
   const [to, ...rest] = emails;
   const cc = rest.length ? rest.join(',') : undefined;
   await sendEmail(to, subject, body, { cc });
-}
-
-// ─── Helper ───────────────────────────────────────────────────────────────────
-
-function snakeToCamelObj(row) {
-  const obj = {};
-  for (const [k, v] of Object.entries(row || {})) {
-    obj[k.replace(/_([a-z])/g, (_, c) => c.toUpperCase())] = v;
-  }
-  return obj;
 }
 
 async function getSyncAlertTelegramUsername() {

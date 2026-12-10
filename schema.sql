@@ -159,7 +159,10 @@ CREATE TABLE IF NOT EXISTS telegram_users (
 CREATE TABLE IF NOT EXISTS internal_team (
   id TEXT PRIMARY KEY,
   email TEXT DEFAULT '',
-  created_at TEXT DEFAULT ''
+  created_at TEXT DEFAULT '',
+  -- Already live in production (confirmed via a live read-only query, 2026-12-10) but missing
+  -- from this file until now — a pre-existing documentation gap, not a new column being added.
+  send_notif BOOLEAN DEFAULT false
 );
 
 CREATE TABLE IF NOT EXISTS business_mapping_values (

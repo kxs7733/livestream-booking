@@ -178,7 +178,11 @@ CREATE TABLE IF NOT EXISTS telegram_users (
 CREATE TABLE IF NOT EXISTS internal_team (
   id VARCHAR(255) PRIMARY KEY,
   email TEXT DEFAULT (''),
-  created_at TEXT DEFAULT ('')
+  created_at TEXT DEFAULT (''),
+  -- BOOLEAN is a MySQL alias for TINYINT(1). Note: mysql2 returns this as a 0/1 JS number, not
+  -- true/false like Supabase does — fine for every current truthy-check usage, but not for a
+  -- strict `=== true` comparison if one is ever added.
+  send_notif BOOLEAN DEFAULT false
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS business_mapping_values (
