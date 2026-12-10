@@ -42,29 +42,10 @@ CREATE TABLE IF NOT EXISTS affiliates (
   pin_hash TEXT DEFAULT ('')
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
-CREATE TABLE IF NOT EXISTS slots (
-  id VARCHAR(255) PRIMARY KEY,
-  seller_id TEXT DEFAULT (''),
-  seller_name TEXT DEFAULT (''),
-  date TEXT DEFAULT (''),
-  start_time TEXT DEFAULT (''),
-  end_time TEXT DEFAULT (''),
-  description TEXT DEFAULT (''),
-  created_at TEXT DEFAULT ('')
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
-CREATE TABLE IF NOT EXISTS bookings (
-  id VARCHAR(255) PRIMARY KEY,
-  slot_id TEXT DEFAULT (''),
-  seller_id TEXT DEFAULT (''),
-  seller_name TEXT DEFAULT (''),
-  affiliate_id TEXT DEFAULT (''),
-  affiliate_name TEXT DEFAULT (''),
-  date TEXT DEFAULT (''),
-  start_time TEXT DEFAULT (''),
-  end_time TEXT DEFAULT (''),
-  booked_at TEXT DEFAULT ('')
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+-- slots/bookings deliberately NOT created here: confirmed (2026-12-10, live read-only check)
+-- these tables don't exist in the real production database at all — the app only ever returns
+-- slots:[]/bookings:[] as hardcoded empty arrays and never reads/writes either table. Carrying
+-- them into the MySQL schema would just be creating dead tables nothing will ever use.
 
 CREATE TABLE IF NOT EXISTS brand_applications (
   id VARCHAR(255) PRIMARY KEY,
@@ -102,7 +83,10 @@ CREATE TABLE IF NOT EXISTS brand_applications (
   seller_pdpa_consent_given TEXT DEFAULT (''),
   loaned_product_return_costs_agreed TEXT DEFAULT (''),
   is_paused TEXT DEFAULT (''),
-  approved_at TEXT DEFAULT ('')
+  approved_at TEXT DEFAULT (''),
+  -- Already live in production (confirmed via a live read-only query, 2026-12-10) but missing
+  -- from schema.sql until now — a pre-existing documentation gap, not a new column being added.
+  transportation_covered BOOLEAN DEFAULT false
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE INDEX idx_brand_applications_shop_id ON brand_applications(shop_id);

@@ -23,6 +23,11 @@ CREATE TABLE IF NOT EXISTS affiliates (
   pin_hash TEXT DEFAULT ''
 );
 
+-- slots/bookings: legacy, superseded by brand_applications/creator_applications. Confirmed
+-- (2026-12-10) these tables do NOT exist in the live production database at all — the app
+-- only ever returns slots:[]/bookings:[] as hardcoded empty arrays, never reads/writes either
+-- table. Kept here only so this file is still a valid from-scratch setup script; do not treat
+-- their presence as evidence the live app actually uses them.
 CREATE TABLE IF NOT EXISTS slots (
   id TEXT PRIMARY KEY,
   seller_id TEXT DEFAULT '',
@@ -83,7 +88,10 @@ CREATE TABLE IF NOT EXISTS brand_applications (
   seller_pdpa_consent_given TEXT DEFAULT '',
   loaned_product_return_costs_agreed TEXT DEFAULT '',
   is_paused TEXT DEFAULT '',
-  approved_at TEXT DEFAULT ''
+  approved_at TEXT DEFAULT '',
+  -- Already live in production (confirmed via a live read-only query, 2026-12-10) but missing
+  -- from this file until now — a pre-existing documentation gap, not a new column being added.
+  transportation_covered BOOLEAN DEFAULT false
 );
 
 CREATE INDEX IF NOT EXISTS idx_brand_applications_shop_id ON brand_applications(shop_id);
