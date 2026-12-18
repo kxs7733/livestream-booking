@@ -2,6 +2,10 @@ node_modules/
 .env
 .env.*
 !.env.example
+# Holds real TEST credentials from Teddy (MySQL password, APP_SHARED_KEY, etc.) in files named
+# e.g. livestream-booking.stefanie.test.env — doesn't match the .env.* pattern above since it
+# ends rather than starts with .env. Never commit anything from this folder.
+GCP Migration/
 .claude/
 GCP_Readiness_Assessment_*.md
 .DS_Store
